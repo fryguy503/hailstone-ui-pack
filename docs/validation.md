@@ -12,6 +12,10 @@ ten-repaint blocks. Across 3,200 repaints, Preview 15's optional classification
 path took 5.4–8.0% more Player-window CPU for Default, Duxa, Nemesis and Vert.
 Preview 16 keeps the fixed Player geometry traversal and ordinary native reads.
 All 20 skins retain their IDs, artwork, input handling and icon scaling.
+All 88 final capture comparisons matched Preview 15 pixel-for-pixel, including
+clip bounds, draw order and spell icon rectangles. The 64 tested input events
+also matched. Native fresh install, upgrade and reinstall registered all 20
+pack choices alongside both built-ins.
 
 ## Preview 15
 
