@@ -4,6 +4,39 @@ The normal addon ships all twenty Lua layout sets. Startup uses its installed
 `lib/layouts/` modules and approved Default inheritance, without a local compiler
 or private `ui-data/` setup. No XML renderer is shipped or used.
 
+## Preview 15
+
+The standard add-on installs all 20 interfaces. A fresh native install, an upgrade
+from public Preview 9 and a reinstall registered all 20 in Options alongside
+Modern and Gamepad. The upgrade preserved the saved-layout fixture and passed
+the native file-ownership check.
+
+All 88 release capture comparisons passed against the preceding Preview 14
+candidate. The checker matched triangle order, clipping, geometry and spell icon
+crops for all 20 skins. The largest filtered color difference was 1/255 and the
+largest source-coordinate difference was below 0.000063 texels.
+
+The spell bar and buff windows retain square icons and the original texture
+crops. Per-skin HUD texture pages retain source resolution and ordering.
+Nemesis’s looking-for-group button includes the original normal, hover, pressed
+and pressed-hover images. Duxa reuses geometry for its fixed Player layout and
+continues to read current game values each repaint. On compatible clients, the
+pack can also skip native reads for Player controls the host identifies as fully
+authored. Other clients use the individual window-property APIs.
+
+On a native client with the optional Player query, all 20 populated HUDs
+produced identical PNGs and draw streams with the query enabled and disabled.
+The Duxa fixture also covered a replaced property reader and clicking Player HP.
+All 64 priority-skin input events matched the preceding candidate.
+
+During development, a populated Plane of Knowledge loopback comparison on the
+installed Windows client measured Preview 12 and the Preview 14 candidate in
+alternating trials. Duxa’s average game-frame time fell from 11.79 to 6.05 ms
+and Default’s from 6.51 to 4.95 ms. For those two skins, Windows private commit
+increased by 127–129 MiB while working set changed by less than 2 MiB. Frame
+time depends on client build, HUD refresh rate and visible windows. The four
+priority skins still spent more CPU per populated repaint than Modern.
+
 ## Preview 10 local performance and appearance checks
 
 `tools/verify_render_matrix.py` derives its test list from `skins.json`. Every
