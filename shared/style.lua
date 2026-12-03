@@ -1,5 +1,6 @@
 -- Standard menus and fields use the same palette and square frame geometry.
 local context = dofile("lib/pack_context.lua")
+if context.importingHud then return context.deferredHudLibrary("lib/style.lua") end
 local base = hs.UI.interfaces.LoadBase("lib/style.lua")
 if base._skinContext == context then return base end
 base._skinContext = context

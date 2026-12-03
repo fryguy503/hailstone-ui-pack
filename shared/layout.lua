@@ -1,6 +1,7 @@
 -- Only unsaved default positions come from source plans. hud.Window applies
 -- the player's saved hud.pos before asking this solver for a starting place.
 local context=dofile("lib/pack_context.lua")
+if context.importingHud then return context.deferredHudLibrary("lib/layout.lua") end
 local base=hs.UI.interfaces.LoadBase("lib/layout.lua")
 if base._sourceContext==context then return base end
 local solve=base.Solve

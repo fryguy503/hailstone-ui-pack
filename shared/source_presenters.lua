@@ -18,6 +18,7 @@ local admissionGraphs=setmetatable({},{__mode="k"})
 local inventoryCoverage=setmetatable({},{__mode="k"})
 local EMPTY={}
 local activePlayer,playerPool=nil,{}
+local slotView,slotViews=nil,{}
 local useSourceVisibility={}
 local function lib(name)
   if libraries[name]==nil then
@@ -61,10 +62,18 @@ local inventoryActions={IW_Destroy=true,IW_Tinting=true,IW_FacePick=true,IW_AltA
 local playerActions={PlayerHP=true,PlayerMana=true,PlayerFatigue=true,PetHP=true,
   GroupRoleTank=true,GroupRoleAssist=true,GroupRolePuller=true}
 local hotActions={HB_PageUpButton=true,HB_PageDownButton=true,HB_PageLeftButton=true,HB_PageRightButton=true}
+local inventorySlots={}
+for n=0,32 do
+  inventorySlots[tostring(n)]=n
+  inventorySlots["inventory/Equip "..n]=n
+  if n>=23 then inventorySlots["inventory/General "..(n-23)]=n end
+end
 local function slot(node)
   local value=node.slot
   if type(value)=="number" then return value>=0 and value<=32 and value%1==0 and value or nil end
   if type(value)~="string" then return nil end
+  local known=inventorySlots[value]
+  if known~=nil then return known end
   local equip=value:match("^inventory/Equip (%d+)$")
   local bag=value:match("^inventory/General (%d+)$")
   local n=tonumber(equip or value:match("^%d+$"))
@@ -87,7 +96,15 @@ function P.Enabled(screen,node)
   if key=="PlayerWindow" and id(node)=="PW_CombatStateAnim" then return true end
   if key and node.type=="Button" and not nativeAction(key,id(node)) then return false end
 end
+local function invalidateSlotVisibility()
+  local slots=slotView
+  while slots do
+    slots.revision=slots.revision+1
+    slots=slots.parent
+  end
+end
 function P.Click(screen,node)
+  if slotView then invalidateSlotVisibility() end
   if screen=="PlayerWindow" then
     local view=activePlayer
     while view do
@@ -953,31 +970,33 @@ local function hotPlan(screen,plan,instance,R)
   if plan._packColorsNormalized and R and R.RetainLayout then R.RetainLayout(record.plan) end
   return record.plan
 end
+local function readShown(view,screen,node)
+  local value=view.shown[node]
+  if not value then value={};view.shown[node]=value end
+  if value.revision~=view.revision then
+    local shown=call("windows","ChildShown",screen,id(node))
+    value.shown=shown==nil and useSourceVisibility or shown
+    value.revision=view.revision
+  end
+  if value.shown==useSourceVisibility then return (node.fields or EMPTY).Visible~=false end
+  return value.shown~=false
+end
 function P.Shown(screen,node)
   if node.sourceReplaced then return false end
   if screen=="PlayerWindow" then
-    local view=activePlayer
-    if not view then return end
-    -- Layout, underlay and draw visit the same authored controls. A Player
-    -- action invalidates this scope along with its current gauge readings.
-    local value=view.shown[node]
-    if not value then value={};view.shown[node]=value end
-    if value.revision~=view.revision then
-      local shown=call("windows","ChildShown",screen,id(node))
-      value.shown=shown==nil and useSourceVisibility or shown
-      value.revision=view.revision
-    end
-    if value.shown==useSourceVisibility then return (node.fields or EMPTY).Visible~=false end
-    return value.shown~=false
+    if activePlayer then return readShown(activePlayer,screen,node) end
+    return
   end
   if screen=="InventoryWindow" and optionalInventoryLists[id(node)] then
     return call("windows","ListInfo",screen,id(node))~=nil
   end
   local record=hotbars[screen]
-  if not record then return end
-  local shown=record.visibility[node]
-  if shown~=nil then if shown~=noHotOverride then return shown end;return end
-  return hotShown(id(node),record)
+  if record then
+    local shown=record.visibility[node]
+    if shown==nil then shown=hotShown(id(node),record) end
+    if shown~=nil and shown~=noHotOverride then return shown end
+  end
+  if slotView and slotView.cache and slotView.screen==screen then return readShown(slotView,screen,node) end
 end
 function P.Resize(screen,plan,instance,R,w,h)
   if family(screen)~="HotButtonWnd" then return end
@@ -1298,10 +1317,7 @@ local function drawPlayerScope(screen,plan,instance,box,R)
   if not ok then error(drawn,0) end
   return drawn,why
 end
-function P.Draw(screen,plan,instance,box,R,layout)
-  P.Frame()
-  plan=hotPlan(screen,plan,instance,R)
-  if screen=="PlayerWindow" then return drawPlayerScope(screen,plan,instance,box,R) end
+local function drawBody(screen,plan,instance,box,R,layout)
   if family(screen)=="ItemDisplayWindow"then
     local s=box.s or 1;local transfer=transferHeight(screen)*s
     local availableHeight=math.max(1,box.h-transfer)
@@ -1357,6 +1373,30 @@ function P.Draw(screen,plan,instance,box,R,layout)
     end
   end
   return true
+end
+function P.Draw(screen,plan,instance,box,R,layout)
+  P.Frame()
+  plan=hotPlan(screen,plan,instance,R)
+  if screen=="PlayerWindow" then return drawPlayerScope(screen,plan,instance,box,R) end
+  -- The original item helper can mutate game state at any point during a
+  -- press, drag, or release. Use its live visibility path for those repaints.
+  if screen~="InventoryWindow" and not hotbars[screen] then return drawBody(screen,plan,instance,box,R,layout) end
+  local cache=ui.IsMouseDown and ui.IsMouseReleased and ui.Mouse
+    and not ui.IsMouseDown(ui.Mouse.Left) and not ui.IsMouseDown(ui.Mouse.Right)
+    and not ui.IsMouseReleased(ui.Mouse.Left) and not ui.IsMouseReleased(ui.Mouse.Right)
+  if not cache and not slotView then return drawBody(screen,plan,instance,box,R,layout) end
+  local n=#slotViews
+  local view=slotViews[n] or {shown=setmetatable({},{__mode="k"}),revision=0}
+  if n>0 then slotViews[n]=nil end
+  view.screen,view.parent,view.revision,view.cache=screen,slotView,view.revision+1,cache
+  slotView=view
+  local ok,drawn,why=pcall(drawBody,screen,plan,instance,box,R,layout)
+  slotView=view.parent
+  if slotView and not cache then invalidateSlotVisibility() end
+  view.parent=nil
+  if #slotViews<4 then slotViews[#slotViews+1]=view end
+  if not ok then error(drawn,0) end
+  return drawn,why
 end
 function P.OpenTools(screen) toolsOpen[screen]=true end
 function P.Tools(screen,title,body,size,s)

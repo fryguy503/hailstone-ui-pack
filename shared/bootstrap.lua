@@ -28,12 +28,22 @@ do
     widgets.managed=scope
     return finishManaged(previous,pcall(fn,...))
   end)
+  local decorationFrames,decorationDepth={},0
   local function decorate(kind,label,first,minimum,maximum,format)
     label=tostring(label or "")
     local x0,y0,x1,y1=ui.GetItemRect()
     local totalRight=x1
-    local options={id=label,caption=(label:match("^(.-)##") or label),
-      hovered=ui.IsItemHovered(),active=ui.IsItemActive(),enabled=not ui.IsItemDisabled()}
+    local owned=context.renderer.DecorateWidget==rawget(context.renderer,"BorrowWidgetArguments")
+    local frame=owned and decorationFrames[decorationDepth]
+    if not frame then
+      frame={box={},options={}}
+      if owned then decorationFrames[decorationDepth]=frame end
+    end
+    local options=frame.options
+    local marker=label:find("##",1,true)
+    options.id,options.caption=label,marker and label:sub(1,marker-1) or label
+    options.hovered,options.active,options.enabled=ui.IsItemHovered(),ui.IsItemActive(),not ui.IsItemDisabled()
+    options.checked,options.fraction,options.valueText=nil,nil,nil
     if kind=="Checkbox" then options.checked=first end
     if kind=="SliderInt" or kind=="SliderFloat" then
       x0,y0,x1,y1=ui.GetItemRect(true)
@@ -42,8 +52,9 @@ do
       local ok,text=pcall(string.format,type(format)=="string" and format or (kind=="SliderInt" and "%d" or "%.2f"),first)
       options.valueText=ok and text or tostring(first)
     end
-    context.renderer.DecorateWidget(context.instance,kind,
-      {x=x0,y=y0,w=x1-x0,h=y1-y0,s=ui.GetIO().uiScale or 1},options)
+    local box=frame.box
+    box.x,box.y,box.w,box.h,box.s=x0,y0,x1-x0,y1-y0,ui.GetIO().uiScale or 1
+    context.renderer.DecorateWidget(context.instance,kind,box,options,frame)
     if (kind=="SliderInt" or kind=="SliderFloat") and options.caption~="" then
       local width,height=ui.CalcTextSize(options.caption)
       local tint=options.enabled and context.instance.palette.text or context.instance.palette.disabled
@@ -58,7 +69,9 @@ do
   local function finishWidget(colors,kind,label,minimum,maximum,format,...)
     ui.PopStyleColor(colors)
     local first=...
+    decorationDepth=decorationDepth+1
     local ok,why=pcall(decorate,kind,label,first,minimum,maximum,format)
+    decorationDepth=decorationDepth-1
     if not ok and not context.decorationError then
       context.decorationError=tostring(why)
       ui.Log("UI skin artwork fallback: "..context.decorationError)

@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "version": "0.2.0-preview.10",
+  "version": "0.2.0-preview.11",
   "skins": [
     {
       "id": "default",
@@ -87,22 +87,38 @@
     {
       "id": "po2-stock",
       "label": "PO2",
-      "source": "po2-stock"
+      "source": "po2-stock",
+      "spellGemCell": [
+        32,
+        32
+      ]
     },
     {
       "id": "po2alt-stock",
       "label": "PO2 Alternate",
-      "source": "po2alt-stock"
+      "source": "po2alt-stock",
+      "spellGemCell": [
+        32,
+        32
+      ]
     },
     {
       "id": "qqcustom-stock",
       "label": "QQ Custom",
-      "source": "qqcustom-stock"
+      "source": "qqcustom-stock",
+      "spellGemCell": [
+        32,
+        32
+      ]
     },
     {
       "id": "qqui-stock",
       "label": "QQ UI",
-      "source": "qqui-stock"
+      "source": "qqui-stock",
+      "spellGemCell": [
+        36,
+        28
+      ]
     },
     {
       "id": "sars-stock",

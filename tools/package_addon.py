@@ -27,6 +27,9 @@ RUNTIME = {"lib/pack_renderer.lua": "shared/renderer.lua",
            "extendedtarget.lua": "shared/extendedtarget.lua",
            "menus.lua": "shared/menus.lua",
            "zz_pack.lua": "shared/bootstrap.lua"}
+# These wrappers import the next library in the approved base chain. A second
+# identical wrapper in a child skin makes the host execute it twice per import.
+INHERITED_HELPERS = {"lib/hud.lua", "lib/theme.lua", "lib/style.lua", "lib/layout.lua", "lib/pregame.lua"}
 
 
 def _owned(root, path):
@@ -235,7 +238,8 @@ def sources(root=ROOT):
     entries = {name: root / name for name in [*expected, "LICENSE"]}
     for name in generator.descriptors(root):
         pack = name.rsplit("/", 1)[0]
-        entries.update({pack + "/" + target: root / source for target, source in RUNTIME.items()})
+        entries.update({pack + "/" + target: root / source for target, source in RUNTIME.items()
+                        if pack == "ui/default" or target not in INHERITED_HELPERS})
     catalog = json.loads((root / "skins.json").read_text(encoding="utf-8"))
     entries.update(_portable_sources(root, catalog))
     has_artwork = (root / "assets/manifest.json").exists()

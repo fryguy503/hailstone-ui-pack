@@ -55,6 +55,17 @@ class LuaScaffoldTests(unittest.TestCase):
         self.assertIn('source="DuxaUI-stock"', profiles["ui/DuxaUI-stock/lib/pack_profile.lua"])
         self.assertIn('index="lib/layouts/index.lua"', profiles["ui/default/lib/pack_profile.lua"])
 
+    def test_spell_gem_cells_require_two_positive_integer_dimensions(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            catalog = json.loads((ROOT / "skins.json").read_text())
+            for bad in ([0, 24], [24, -1], [True, 24], [24], [24, 513], "24x24"):
+                with self.subTest(cell=bad):
+                    catalog["skins"][0]["spellGemCell"] = bad
+                    (root / "skins.json").write_text(json.dumps(catalog))
+                    with self.assertRaisesRegex(ValueError, "spell gem cells"):
+                        generator.descriptors(root)
+
     def test_incomplete_runtime_cannot_be_packaged_as_a_finished_ui(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -74,7 +85,8 @@ class LuaScaffoldTests(unittest.TestCase):
             _, archive = packager.package("0.2.0-preview.1", root / "output", root)
             with zipfile.ZipFile(archive) as z:
                 self.assertIsNone(z.testzip())
-                self.assertEqual(len(z.namelist()), 1 + 20 * (4 + len(packager.RUNTIME)))
+                self.assertEqual(len(z.namelist()), 1 + 20 * (4 + len(packager.RUNTIME))
+                                 - 19 * len(packager.INHERITED_HELPERS))
                 self.assertIn("ui/default/lib/pack_renderer.lua", z.namelist())
                 self.assertIn("ui/default/zz_pack.lua", z.namelist())
                 self.assertIn("ui/default/lib/layouts/index.lua", z.namelist())

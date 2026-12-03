@@ -114,9 +114,11 @@ local function family(screen)
   if screen:match("^Bag%d+$") or screen=="WorldContainer" then return "ContainerWindow" end
   if screen=="SpellDisplayWindow" or screen:match("^SpellDisplayWindow#%d+$") then return "SpellDisplayWindow" end
 end
-local function containerIdentity(screen)
+local function containerIdentity(screen,known)
   local name,count,combine,where,slot=call("inventory","BagInfo",screen)
   if not name or type(count)~="number" or count<1 then return nil end
+  if known and known.name==name and known.count==count and known.combine==combine
+    and known.where==where and known.slot==slot then return known end
   return {name=name,count=count,combine=combine,where=where,slot=slot}
 end
 local function containerCurrent(screen,known)
@@ -322,7 +324,7 @@ local function state(instance,screen)
   if not value then value={};instance.modelPresenters[screen]=value end
   return value
 end
-local function prepare(screen,plan,instance)
+local function prepare(screen,plan,instance,observed)
   if family(screen)~="ContainerWindow" then
     if not aliases[screen] and screen~="BookWindow" then return plan end
     local s=state(instance,screen)
@@ -337,10 +339,10 @@ local function prepare(screen,plan,instance)
     end
     return s.plan
   end
-  local identity=containerIdentity(screen)
+  local s=state(instance,screen)
+  local identity=observed or containerIdentity(screen,s.container)
   local count,combine=identity and identity.count,identity and identity.combine
   count=math.max(0,math.min(256,tonumber(count) or 0))
-  local s=state(instance,screen)
   s.container=identity
   if s.source==plan and s.count==count and s.combine==combine then return s.plan end
   s.source,s.count,s.combine=plan,count,combine
@@ -590,8 +592,15 @@ function M.DrawControl(screen,node,box,instance,R)
     R.PaintControl(screen,node,box,instance)
     -- Finish the parent graph and all footer clips before switching draw lists.
     -- Older hosts account Lua clip pushes only on the most recent draw list.
-    scope.lootPanes=scope.lootPanes or{}
-    scope.lootPanes[#scope.lootPanes+1]={node=node,box={x=box.x,y=box.y,w=box.w,h=box.h,s=box.s}}
+    local n=scope.lootCount+1
+    scope.lootCount=n
+    local panes=scope.lootPanes
+    if not panes then panes={};scope.lootPanes=panes end
+    local pane=panes[n]
+    if not pane then pane={box={}};panes[n]=pane end
+    pane.node=node
+    local target=pane.box
+    target.x,target.y,target.w,target.h,target.s=box.x,box.y,box.w,box.h,box.s
     return true
   end
   local message=unavailable[family(screen)] and unavailable[family(screen)][id(node)]
@@ -600,32 +609,38 @@ function M.DrawControl(screen,node,box,instance,R)
   ui.TextDisabled(message)
   return true
 end
+local function paintContents(scope,screen,plan,instance,area,R)
+  local drawn,why=drawGraph(screen,plan,instance,area,R)
+  if drawn then
+    for n=1,scope.lootCount do
+      if not stillCurrent(screen,scope) then break end
+      local pane=scope.lootPanes[n]
+      drawLootPane(screen,pane.node,pane.box,instance,R)
+    end
+  end
+  return drawn,why
+end
 function M.Draw(screen,plan,instance,box,R)
-  local scope={shown=call("windows","Shown",screen)}
+  local saved=state(instance,screen)
+  local previous=activeDraws[screen]
+  local scope=saved.scope
+  if not scope then scope={area={}};saved.scope=scope
+  elseif previous then scope={area={}} end
+  scope.shown,scope.retired,scope.container,scope.lootCount=call("windows","Shown",screen),false,nil,0
   if family(screen)=="ContainerWindow" then
-    scope.container=containerIdentity(screen)
-    local previous=instance.modelPresenters and instance.modelPresenters[screen]
-    if not scope.container or previous and previous.source==plan and not sameContainer(previous.container,scope.container) then
+    scope.container=containerIdentity(screen,saved.container)
+    if not scope.container or saved.source==plan and not sameContainer(saved.container,scope.container) then
       return true,nil,true
     end
   end
   if not stillCurrent(screen,scope) then return true,nil,true end
-  local prepared=prepare(screen,plan,instance)
+  local prepared=prepare(screen,plan,instance,scope.container)
   local extra=extensionHeight(screen)*(box.s or 1)
-  local area={x=box.x,y=box.y,w=box.w,h=math.max(1,box.h-extra),s=box.s}
+  local area=scope.area
+  area.x,area.y,area.w,area.h,area.s=box.x,box.y,box.w,math.max(1,box.h-extra),box.s
   prepared=fitContainer(screen,prepared,instance,R,area.w/(area.s or 1),area.h/(area.s or 1))
-  local previous=activeDraws[screen]
   activeDraws[screen]=scope
-  local success,ok,why=pcall(function()
-    local drawn,reason=drawGraph(screen,prepared,instance,area,R)
-    if drawn then
-      for _,pane in ipairs(scope.lootPanes or{})do
-        if not stillCurrent(screen,scope)then break end
-        drawLootPane(screen,pane.node,pane.box,instance,R)
-      end
-    end
-    return drawn,reason
-  end)
+  local success,ok,why=pcall(paintContents,scope,screen,prepared,instance,area,R)
   activeDraws[screen]=previous
   if not success then error(ok,0) end
   if not stillCurrent(screen,scope) then return true,nil,true end

@@ -10,9 +10,22 @@ import argparse
 import hashlib
 import json
 from pathlib import Path
+from audit_sources import _read_xml
 
 from portable_assets import open_source_image, safe_image
 from portable_layouts import ROOT, audit_layouts
+
+
+def spell_gem_cell(game: Path, skin: str) -> list[int]:
+    """Read the spell-bar override before the effective shared animation file."""
+    for name in ("EQUI_CastSpellWnd.xml", "EQUI_Animations.xml"):
+        path = game / "uifiles" / skin / name
+        if not path.exists():
+            path = game / "uifiles/default" / name
+        for entry in _read_xml(path):
+            if entry.tag.casefold() == "ui2danimation" and entry.get("item", "").casefold() == "a_spellgems":
+                return [int(entry.findtext(tag)) for tag in ("CellWidth", "CellHeight")]
+    raise ValueError(f"Missing original spell-gem grid for {skin}")
 
 
 def validate(game: Path, seed: Path, report_path: Path) -> dict:
@@ -23,6 +36,12 @@ def validate(game: Path, seed: Path, report_path: Path) -> dict:
     rows = {skin["id"]: {**skin, "original_images": 0, "shared_images": 0, "missing": [], "errors": []}
             for skin in layouts_report["skins"]}
     layers = [*sorted((seed / "servers").glob("*/assets")), game]
+    catalog = json.loads((ROOT / "skins.json").read_text(encoding="utf-8"))
+    for skin in catalog["skins"]:
+        row = rows[skin["id"]]
+        row["spell_gem_cell"] = spell_gem_cell(game, skin["source"])
+        if row["spell_gem_cell"] != skin.get("spellGemCell", [24, 24]):
+            row["errors"].append("Spell gem cell dimensions differ from the authored grid")
     for logical, resource in manifest["resources"].items():
         source_name = resource.get("shared_from", logical)
         source = next((path for layer in layers if (path := safe_image(layer, source_name))), None)

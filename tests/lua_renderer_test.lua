@@ -234,6 +234,32 @@ run("retained flat groups preserve live visibility and underlay order",function(
   api.windows.ClickChild=original
 end)
 
+run("retained fixed source groups sample visibility before painting and respect replaced IDs",function()
+  local I=fixture({version=2,portable=1,windows={},images={},animations={},templates={}})
+  local previous=rawget(_G,"hailstone_skin_model_presenters")
+  local id,under=R.Bindings.Id,api.windows.ChildUnder
+  local shown,ids=false,{}
+  local adapter={BorrowsDrawRects=true,Handles=function()return true end,CanDraw=function()return true end}
+  function adapter.Shown(_,n)return n.name~="Second" or shown end
+  function adapter.DrawControl(_,n)
+    ids[#ids+1]=n.name
+    if n.name=="First" then shown=true end
+    return true
+  end
+  rawset(_G,"hailstone_skin_model_presenters",adapter)
+  local root=plan(node("Label","First"),node("Label","Second"),node("Label","Third"))
+  R.RetainLayout(root)
+  R.Draw("TargetWindow",root,I,box,adapter)
+  equal(table.concat(ids,","),"First,Third","a sibling made visible during paint enters the following paint")
+  ids={}
+  R.Bindings.Id=function(n)return n.name=="Third" and "A_TargetBoxStaticAnimX" or id(n) end
+  api.windows.ChildUnder=function(_,name)return name=="A_TargetBoxStaticAnimX" end
+  R.Draw("TargetWindow",root,I,box,adapter)
+  equal(table.concat(ids,","),"Third,First,Second","external ID overrides can introduce underlay candidates")
+  R.Bindings.Id,api.windows.ChildUnder=id,under
+  rawset(_G,"hailstone_skin_model_presenters",previous)
+end)
+
 run("flat source flows preserve mutable visibility and conditional underlay order",function()
   local I=fixture({version=2,portable=1,windows={},images={},animations={},templates={}})
   local old=rawget(_G,"hailstone_skin_model_presenters")
@@ -650,6 +676,18 @@ run("theme gauge keys select distinct selected-source templates",function()
     S.draws={};T.Bar(key,0,0,100,10,1,0.5,nil,{});equal(S.draws[1][6],(n-1)*8/64,key)
   end
   S.draws={};T.Bar("aa",0,0,100,10,1,0.5,nil,{});equal(S.draws[1][6],24/64)
+end)
+run("sprite tint accepts normalized, byte, named, missing and non-finite components",function()
+  local I=artFixture()
+  local function tint(value,r,g,b,a)
+    S.draws={};check(R.Animation(I,"A",box,value));local args=S.draws[1]
+    equal(args[10],r);equal(args[11],g);equal(args[12],b);equal(args[13],a)
+  end
+  tint({0,.25,1,.5},0,.25,1,.5)
+  tint({[1]=0,[2]=0,[3]=0,[4]=1,R="255",G="32",B=16,Alpha=128},1,32/255,16/255,128/255)
+  tint({1,.5,0},1,.5,0,1)
+  tint({0/0,math.huge,-math.huge,1},0,0,0,1)
+  tint({-.5,.25,0,1},-.5,.25,0,1)
 end)
 run("primitive decorations preserve original item and action identity",function()
   local I,index=artFixture();index.templates.B={fields={Normal="A",Pressed="B",Flyby="C"}}
@@ -1166,6 +1204,23 @@ run("dialog frame-only chrome cannot paint a background middle or titlebar",func
   for _,draw in ipairs(S.draws)do equal(draw[6],0,"only source edge pieces")end
   for _,event in ipairs(S.events)do check(event.kind~="fill","outer frame must not wipe existing controls")end
   local token=R.PushStyle(I);equal(token.vars,7,"window popup tab grab and scrollbar geometry are square");R.PopStyle(token)
+end)
+run("batched styles reuse their vectors, update live colors and pop native counts",function()
+  local I=artFixture()
+  local colors,vars
+  ui.PushStyleColors=function(values) colors=values;S.colors=S.colors+2;return 2 end
+  ui.PushStyleVars=function(values) vars=values;S.vars=S.vars+3;return 3 end
+  local token=R.PushStyle(I)
+  check(#colors>=5);equal(#vars,21);equal(vars[2],0);equal(vars[3],false)
+  equal(token.colors,2);equal(token.vars,3);R.PopStyle(token);equal(S.colors,0);equal(S.vars,0)
+  local beforeColors,beforeVars=colors,vars
+  R.PopStyle(R.PushStyle(I));equal(colors,beforeColors);equal(vars,beforeVars)
+  local old=I.palette.text[1]
+  I.palette.text[1]=old/2
+  R.PopStyle(R.PushStyle(I))
+  check(colors~=beforeColors);equal(colors[2],old/2)
+  I.palette.text[1]=old
+  ui.PushStyleColors,ui.PushStyleVars=nil,nil
 end)
 run("dialog background-only chrome excludes frame titlebar and fallback borders",function()
   local I,index=artFixture()

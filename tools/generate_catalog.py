@@ -22,12 +22,16 @@ def descriptors(root=ROOT):
         if not ID.fullmatch(skin["id"]) or not ID.fullmatch(skin["source"]):
             raise ValueError("skin IDs and source folders must be safe addon components")
         if any(not isinstance(value, str) or not value.isascii() or "\n" in value
-               or "\r" in value for key, value in skin.items() if key != "emptyHudCaptions"):
+               or "\r" in value for key, value in skin.items() if key not in ("emptyHudCaptions", "spellGemCell")):
             raise ValueError("catalog values must be single-line ASCII")
         captions = skin.get("emptyHudCaptions", [])
         if not isinstance(captions, list) or any(not isinstance(name, str) or not ID.fullmatch(name)
                                                   for name in captions):
             raise ValueError("empty HUD captions must identify authored screen names")
+        cell = skin.get("spellGemCell", [24, 24])
+        if (not isinstance(cell, list) or len(cell) != 2
+                or any(type(n) is not int or not 1 <= n <= 512 for n in cell)):
+            raise ValueError("spell gem cells require two positive pixel dimensions")
         result[f"ui/{skin['id']}/ui.ini"] = (
             f"name={skin['label']}\n"
             f"description={skin['label']} artwork, frames and controls across the interface.\n" +
@@ -47,6 +51,9 @@ def generated_files(root=ROOT):
         if skin.get("emptyHudCaptions"):
             captions = ",".join(f"[{json.dumps(name)}]=true" for name in skin["emptyHudCaptions"])
             fields += ", emptyHudCaptions={" + captions + "}"
+        if "spellGemCell" in skin:
+            width, height = skin["spellGemCell"]
+            fields += f", spellGemCell={{w={width},h={height}}}"
         result[f"ui/{skin['id']}/lib/pack_profile.lua"] = "return {" + fields + "}\n"
     return result
 

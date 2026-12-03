@@ -73,16 +73,22 @@ local function presenterCall(screen,fn,...)
   return ok,result
 end
 
+local infinity=math.huge
 local function number(value, default)
   local n = tonumber(value)
-  if not n or n ~= n or n == math.huge or n == -math.huge then return default or 0 end
-  return n
+  if n and n<infinity and n>-infinity then return n end
+  return default or 0
 end
 local function clamp(value, low, high) return math.max(low, math.min(high, value)) end
 local function truth(value) return value == true or value == 1 or value == "true" end
 local function components(value)
-  local r,g,b,a = number(value.r or value.R or value[1]), number(value.g or value.G or value[2]),
-    number(value.b or value.B or value[3]), value.a or value.Alpha or value[4]
+  local r,g,b,a=value.r or value.R or value[1],value.g or value.G or value[2],
+    value.b or value.B or value[3],value.a or value.Alpha or value[4]
+  -- Source and host colors are normally already four unit floats. Keep the
+  -- byte, sparse, string and non-finite forms available to other callers.
+  if type(r)=="number" and type(g)=="number" and type(b)=="number" and type(a)=="number"
+      and r>=0 and r<=1 and g>=0 and g<=1 and b>=0 and b<=1 and a>=0 and a<=1 then return r,g,b,a end
+  r,g,b=number(r),number(g),number(b)
   if a~=nil then a=number(a) end
   local unit = math.max(r,g,b, a or 0) > 1 and 255 or 1
   return r/unit,g/unit,b/unit,(a == nil and unit or a)/unit
@@ -164,13 +170,21 @@ function R.RetainLayout(node)
   if #source<=512 then retainedGroups[node]={source=source,flow=flow,leaves=leaves} end
 end
 
+local function inheritFields(instance,node)
+  local defaults=(instance.index.defaults or EMPTY)[node.type]
+  if not defaults then return end
+  local meta=instance.fieldDefaults[defaults]
+  if not meta then meta={__index=defaults};instance.fieldDefaults[defaults]=meta end
+  node.fields=setmetatable(node.fields or {},meta)
+end
+
 function R.New(profile)
   profile = profile or {}
   local key = tostring(profile.id or profile.source or profile) .. "\n" .. tostring(profile.index)
     .. "\n" .. tostring(profile.revision or profile.generation or "")
   if instances[key] then return instances[key] end
   local instance = {profile=profile, messages={}, folded={}, plans={}, textures={}, spriteFrames={}, controls={}, preflight={},buckets={},baseBuckets={},
-    chromeMetrics=setmetatable({},{__mode="k"}),mergedTemplates={},controlTint={}}
+    chromeMetrics=setmetatable({},{__mode="k"}),mergedTemplates={},controlTint={},fieldDefaults={}}
   instance.dataRoot=type(profile.index)=="string" and profile.index:match("^(lib/layouts)/") or "lib/compiled"
   local index, why = load(instance, profile.index or "lib/compiled/index.lua")
   if index and profile.source~=nil and (type(profile.source)~="string" or type(index.skin)~="string"
@@ -203,8 +217,7 @@ function R.New(profile)
   end
   instance.style = instance.index.style or {}
   for _,entry in pairs(instance.index.templates or {}) do
-    local defaults=(instance.index.defaults or {})[entry.type]
-    if defaults then entry.fields=setmetatable(entry.fields or {},{__index=defaults}) end
+    inheritFields(instance,entry)
   end
   instance.palette = {}
   for name, value in pairs(DEFAULT) do instance.palette[name] = value end
@@ -245,8 +258,7 @@ function R.Resolve(screen, instance)
     if not plan then emit(instance,"plan:"..alias,"Malformed compact control graph: "..alias);instance.plans[alias]=false;return nil end
   end
   local function hydrate(node)
-    local defaults=(instance.index.defaults or {})[node.type]
-    if defaults then node.fields=setmetatable(node.fields or {},{__index=defaults}) end
+    inheritFields(instance,node)
     if not node._packColorsNormalized then
       for name,c in pairs(node.colors or {}) do
         node.colors[name]={number(c.r or c.R or c[1])/255,number(c.g or c.G or c[2])/255,
@@ -963,6 +975,7 @@ local function decalRect(node,box)
   local h=type(size)=="table" and number(size.CY or size.cy or size[2])*s or box.h
   return box.x+x,box.y+y,math.max(0,w),math.max(0,h)
 end
+R.DecalRect=decalRect
 local function point(box) ui.SetCursorScreenPos(box.x,box.y) end
 local hitRect=rawget(ui,"HitRect")
 local function hit(id,box,enabled)
@@ -1046,30 +1059,38 @@ local function buttonArt(instance,node,box,hover,pressed,checked,enabled,tint,sk
 end
 
 local function sliderArt(instance,node,box,fraction,hover,pressed,enabled)
-  local t=nodeTemplate(instance,node,"Slider") or {}
-  local vertical=truth((node.fields or {}).Vertical)
+  local t=nodeTemplate(instance,node,"Slider") or EMPTY
+  local vertical=truth((node.fields or EMPTY).Vertical)
   local left,right=t.EndCapLeft,t.EndCapRight
-  local lw,lh=natural(instance,left);local rw,rh=natural(instance,right)
   local s=box.s or 1
-  local track=rect(box.x,box.y,box.w,box.h)
+  local x,y,w,h=box.x,box.y,box.w,box.h
+  local tx,tw=x,w
   if not vertical then
-    lw=math.min(lw*s,box.w/2);rw=math.min(rw*s,box.w-lw)
-    track=rect(box.x+lw,box.y,box.w-lw-rw,box.h)
-    R.Animation(instance,left,rect(box.x,box.y,lw,box.h))
-    R.Animation(instance,right,rect(box.x+box.w-rw,box.y,rw,box.h))
+    local lw=math.min(natural(instance,left)*s,w/2)
+    local rw=math.min(natural(instance,right)*s,w-lw)
+    tx,tw=x+lw,math.max(0,w-lw-rw)
+    drawAnimation(instance,left,x,y,lw,h)
+    drawAnimation(instance,right,x+w-rw,y,rw,h)
   end
-  if not R.Animation(instance,t.Background or t.Middle,track) then filled(track,instance.palette.background);border(track,instance.palette.border) end
-  local thumb=type(t.Thumb)=="table" and t.Thumb or {Normal=t.Thumb or t.Normal}
-  local art=(enabled==false and thumb.Disabled) or pressed and (hover and thumb.PressedFlyby or thumb.Pressed)
-    or hover and thumb.Flyby or thumb.Normal
-  art=art or thumb.Normal
+  if not drawAnimation(instance,t.Background or t.Middle,tx,y,tw,h) then
+    if tw>0 and h>0 then ui.DrawRectFilled(tx,y,tx+tw,y+h,unpack(instance.palette.background)) end
+    local line=instance.palette.border
+    ui.DrawRect(tx,y,tx+math.max(0,tw),y+math.max(0,h),line[1],line[2],line[3],line[4],0,1)
+  end
+  local thumb=t.Thumb
+  local art=thumb or t.Normal
+  if type(thumb)=="table" then
+    art=(enabled==false and thumb.Disabled) or pressed and (hover and thumb.PressedFlyby or thumb.Pressed)
+      or hover and thumb.Flyby or thumb.Normal
+  end
   local nw,nh=natural(instance,art)
   local knob=math.min(vertical and box.h or box.w,math.max(8*s,(vertical and nh or nw)*s))
   if nw==0 and nh==0 then knob=math.min(vertical and box.h or box.w,math.max(8*s,vertical and box.w or box.h)) end
   fraction=clamp(number(fraction),0,1)
-  local handle=vertical and rect(box.x,box.y+(box.h-knob)*fraction,box.w,knob)
-    or rect(box.x+(box.w-knob)*fraction,box.y,knob,box.h)
-  if not R.Animation(instance,art,handle) then filled(handle,instance.palette.border) end
+  if vertical then y,h=y+(h-knob)*fraction,knob else x,w=x+(w-knob)*fraction,knob end
+  if not drawAnimation(instance,art,x,y,w,h) and w>0 and h>0 then
+    ui.DrawRectFilled(x,y,x+w,y+h,unpack(instance.palette.border))
+  end
 end
 local dynamicArt,paintDynamicArt,phases
 local function buttonCaptionColor(instance,screen,node,enabled,hover,pressed)
@@ -1123,7 +1144,7 @@ end
 
 local function gaugeArt(instance,node,x,y,w,h,s,fraction,tint,alpha,f,sections)
   if w <= 0 or h <= 0 then return end
-  alpha=number(alpha,1)
+  if alpha~=1 then alpha=number(alpha,1) end
   if f==nil then f=nodeTemplate(instance,node,"Gauge") end
   local center,width=x,w
   local left,right
@@ -1424,25 +1445,65 @@ local styleColors={
   {"HeaderActive","border"},{"Border","outline"},
 }
 local roundingVars={"FrameRounding","WindowRounding","ChildRounding","PopupRounding","TabRounding","GrabRounding","ScrollbarRounding"}
+local paletteRoles={"text","disabled","background","border"}
 local styleTokens={}
-function R.PushStyle(instance)
-  local colors,vars=0,0
+local function currentStyle(batch,p)
+  if not batch or batch.col~=ui.Col or batch.var~=ui.StyleVar then return false end
+  for i,role in ipairs(paletteRoles) do
+    local c,at=p[role],(i-1)*4
+    if c[1]~=batch.palette[at+1] or c[2]~=batch.palette[at+2] or c[3]~=batch.palette[at+3]
+        or c[4]~=batch.palette[at+4] then return false end
+  end
+  return true
+end
+local function buildStyle(instance)
   local p=instance.palette
+  local batch={colors={},vars={},palette={},col=ui.Col,var=ui.StyleVar}
+  for i,role in ipairs(paletteRoles) do
+    local c,at=p[role],(i-1)*4
+    batch.palette[at+1],batch.palette[at+2],batch.palette[at+3],batch.palette[at+4]=c[1],c[2],c[3],c[4]
+  end
+  local colors,vars=batch.colors,batch.vars
   for _,entry in ipairs(styleColors) do
     local name,role=entry[1],entry[2]
     if ui.Col and ui.Col[name] then
+      local at=#colors+1
+      colors[at]=ui.Col[name]
       if role=="field" or role=="outline" then
         local bg,text=p.background,p.text
         local base,ink=.9,.1
         if role=="outline" then base,ink=.68,.32 end
-        ui.PushStyleColor(ui.Col[name],bg[1]*base+text[1]*ink,
-          bg[2]*base+text[2]*ink,bg[3]*base+text[3]*ink,1)
-      else ui.PushStyleColor(ui.Col[name],unpack(p[role])) end
-      colors=colors+1
+        colors[at+1],colors[at+2],colors[at+3],colors[at+4]=bg[1]*base+text[1]*ink,
+          bg[2]*base+text[2]*ink,bg[3]*base+text[3]*ink,1
+      else
+        local c=p[role]
+        colors[at+1],colors[at+2],colors[at+3],colors[at+4]=c[1],c[2],c[3],c[4] or 1
+      end
     end
   end
   for _,name in ipairs(roundingVars) do
-    if ui.StyleVar and ui.StyleVar[name] then ui.PushStyleVar(ui.StyleVar[name],0);vars=vars+1 end
+    if ui.StyleVar and ui.StyleVar[name] then
+      local at=#vars+1
+      vars[at],vars[at+1],vars[at+2]=ui.StyleVar[name],0,false
+    end
+  end
+  instance.styleBatch=batch
+  return batch
+end
+function R.PushStyle(instance)
+  local batch=instance.styleBatch
+  if not currentStyle(batch,instance.palette) then batch=buildStyle(instance) end
+  local colors,vars
+  local pushColors,pushVars=rawget(ui,"PushStyleColors"),rawget(ui,"PushStyleVars")
+  if pushColors and pushVars then
+    colors=pushColors(batch.colors)
+    vars=pushVars(batch.vars)
+  else
+    local list=batch.colors
+    for i=1,#list,5 do ui.PushStyleColor(list[i],list[i+1],list[i+2],list[i+3],list[i+4]) end
+    list=batch.vars
+    for i=1,#list,3 do ui.PushStyleVar(list[i],0) end
+    colors,vars=#batch.colors//5,#list//3
   end
   local key=colors*(#roundingVars+1)+vars
   local token=styleTokens[key]
@@ -1963,15 +2024,22 @@ local function clipBounds(node,x,y,w,h,s)
   if node.type=="Gauge" then
     -- The authored caption may lie outside its gauge's own track.
     local fields=node.fields or EMPTY
-    local dx,dy=number(fields.TextOffsetX)*s,number(fields.TextOffsetY)*s
-    if dx<0 then x=x+dx else right=right+dx end
-    if dy<0 then y=y+dy else bottom=bottom+dy end
+    local dx,dy=fields.TextOffsetX,fields.TextOffsetY
+    if dx and dx~=0 then
+      dx=number(dx)*s
+      if dx<0 then x=x+dx else right=right+dx end
+    end
+    if dy and dy~=0 then
+      dy=number(dy)*s
+      if dy<0 then y=y+dy else bottom=bottom+dy end
+    end
   end
   return x,y,right,bottom
 end
 
 local function clippedControl(screen,node,x,y,w,h,s)
   if not cullClipped or x<clipRight and x+w>clipLeft and y<clipBottom and y+h>clipTop then return false end
+  if node.type~="Gauge" then return cullClipped(screen,node) end
   local left,top,right,bottom=clipBounds(node,x,y,w,h,s)
   return (left>=clipRight or right<=clipLeft or top>=clipBottom or bottom<=clipTop)
     and cullClipped(screen,node)
@@ -1982,6 +2050,19 @@ local function underlay(screen,node)
   local id=B.Id(node)
   if underlayPrefix and id:find(underlayPrefix,1,true)~=1 then return false end
   return B.Call("windows","ChildUnder",screen,id)
+end
+
+local function noUnderlayCandidates(group)
+  if not borrowDrawRects or underlayPrefix==nil then return false end
+  if underlayPrefix==false then return true end
+  if B.Id~=sourceId then return false end
+  if group.underlayPrefix~=underlayPrefix then
+    group.underlayPrefix,group.sourceOrder=underlayPrefix,true
+    for _,child in ipairs(group.source)do
+      if sourceId(child):find(underlayPrefix,1,true)==1 then group.sourceOrder=false;break end
+    end
+  end
+  return group.sourceOrder
 end
 
 local function fixedChildren(instance,screen,node,group,box)
@@ -2013,15 +2094,18 @@ local function fixedChildren(instance,screen,node,group,box)
     if not clippedControl(screen,spot.node,box.x+spot.x,box.y+spot.y,spot.w,spot.h,scale)
         and B.Shown(screen,spot.node) then visible[#visible+1]=spot end
   end
-  for i,spot in ipairs(visible)do
-    if underlay(screen,spot.node) then
-      under[#under+1]=spot
-      visible[i]=false
+  if noUnderlayCandidates(group) then under=visible
+  else
+    for i,spot in ipairs(visible)do
+      if underlay(screen,spot.node) then
+        under[#under+1]=spot
+        visible[i]=false
+      end
     end
+    if #under>0 then
+      for _,spot in ipairs(visible)do if spot then under[#under+1]=spot end end
+    else under=visible end
   end
-  if #under>0 then
-    for _,spot in ipairs(visible)do if spot then under[#under+1]=spot end end
-  else under=visible end
   for _,spot in ipairs(under)do
     if spot.w>0 and spot.h>0 and (not paintFilter or not paintFilter(screen,spot.node)) then
       local at=borrowed or {}
@@ -2033,17 +2117,8 @@ local function fixedChildren(instance,screen,node,group,box)
 end
 
 local function orderedFlow(node,group)
-  if not borrowDrawRects or underlayPrefix==nil then return false end
   if node.type~="TileLayoutBox" and (node.fields or EMPTY).Style_Dividers~=false then return false end
-  if underlayPrefix==false then return true end
-  if B.Id~=sourceId then return false end
-  if group.underlayPrefix~=underlayPrefix then
-    group.underlayPrefix,group.sourceOrder=underlayPrefix,true
-    for _,child in ipairs(group.source)do
-      if sourceId(child):find(underlayPrefix,1,true)==1 then group.sourceOrder=false;break end
-    end
-  end
-  return group.sourceOrder
+  return noUnderlayCandidates(group)
 end
 
 local function drawOrderedFlow(instance,screen,node,group,box)
@@ -2382,35 +2457,62 @@ end
 
 -- Decoration runs AFTER an inherited widget. It must never register an item, move the
 -- cursor, inspect input or dispatch an action: the original widget owns all interaction.
-function R.DecorateWidget(instance,kind,box,opts)
-  opts=opts or {};box.s=box.s or box.scale or 1
+local function widgetAppearance(instance,kind,face,vertical)
+  local entries=instance.widgetAppearance
+  if not entries then entries={};instance.widgetAppearance=entries end
+  local key=kind=="Checkbox" and "check" or kind=="Button" and "button" or vertical and "vertical" or "horizontal"
+  local selected=kind=="Checkbox" and selector(instance,"checkbox") or nil
+  local node=entries[key]
+  if not node or node.font~=face or node.art.drawTemplate~=selected then
+    node={type=kind=="Slider" and "Slider" or "Button",font=face,art={drawTemplate=selected},
+      fields={Style_HCenter=kind~="Checkbox",Style_VCenter=true,Vertical=vertical},_packColorsNormalized=true}
+    entries[key]=node
+  end
+  return node
+end
+local function widgetRect(scratch,key,x,y,w,h,s)
+  local at=scratch and scratch[key]
+  if not at then at={};if scratch then scratch[key]=at end end
+  at.x,at.y,at.w,at.h,at.s=x,y,w,h,s
+  return at
+end
+function R.DecorateWidget(instance,kind,box,opts,scratch)
+  opts=opts or EMPTY;box.s=box.s or box.scale or 1
   local enabled=opts.enabled~=false
-  local f=instance.style.fonts or {}
-  local caption=tostring(opts.caption or ""):gsub("##.*$","")
-  local node={name=opts.id or kind,type="Button",font=f.button or f.text or 3,fields={Style_HCenter=true,Style_VCenter=true}}
+  local f=instance.style.fonts or EMPTY
+  local face=f.button or f.text or 3
+  local caption=tostring(opts.caption or "")
+  local marker=caption:find("##",1,true)
+  if marker then caption=caption:sub(1,marker-1) end
   local tint=opts.danger and (instance.palette.danger or instance.palette.hp) or nil
   if kind=="Button" or kind=="SmallButton" then
+    local node=widgetAppearance(instance,"Button",face)
     buttonArt(instance,node,box,opts.hovered or opts.primary,opts.active,opts.checked,enabled,tint)
     if opts.primary or opts.checked then border(box,instance.palette.text) end
     text(instance,node,box,caption,enabled and instance.palette.text or instance.palette.disabled)
   elseif kind=="Checkbox" then
-    node.art={drawTemplate=selector(instance,"checkbox")}
+    local node=widgetAppearance(instance,"Checkbox",face)
     ui.PushFont(font(instance,node));local _,height=ui.CalcTextSize("Ag");ui.PopFont()
     local size=math.min(box.h,height+4*box.s)
-    local marker={x=box.x,y=box.y+(box.h-size)/2,w=size,h=size,s=box.s}
+    local marker=widgetRect(scratch,"marker",box.x,box.y+(box.h-size)/2,size,size,box.s)
     buttonArt(instance,node,marker,opts.hovered,opts.active,opts.checked,enabled,tint)
     if opts.checked and not nodeTemplate(instance,node,"Button") then
-      filled(rect(marker.x+size*0.25,marker.y+size*0.25,size*0.5,size*0.5),enabled and instance.palette.text or instance.palette.disabled)
+      if size>0 then
+        local x,y=marker.x+size*.25,marker.y+size*.25
+        ui.DrawRectFilled(x,y,x+size*.5,y+size*.5,unpack(enabled and instance.palette.text or instance.palette.disabled))
+      end
     end
-    node.fields.Style_HCenter=false
-    text(instance,node,rect(box.x+size+5*box.s,box.y,math.max(0,box.w-size-5*box.s),box.h),caption,enabled and instance.palette.text or instance.palette.disabled)
+    local label=widgetRect(scratch,"label",box.x+size+5*box.s,box.y,math.max(0,box.w-size-5*box.s),math.max(0,box.h))
+    text(instance,node,label,caption,enabled and instance.palette.text or instance.palette.disabled)
   elseif kind=="SliderInt" or kind=="SliderFloat" or kind=="Slider" then
-    node.type="Slider";node.fields.Vertical=opts.vertical
+    local node=widgetAppearance(instance,"Slider",face,truth(opts.vertical))
     sliderArt(instance,node,box,opts.fraction,opts.hovered,opts.active,enabled)
     text(instance,node,box,opts.valueText or caption,enabled and instance.palette.text or instance.palette.disabled)
   else return false end
   return true
 end
+-- Only this implementation consumes its geometry and options synchronously.
+R.BorrowWidgetArguments=R.DecorateWidget
 
 function R.StyleTheme(T,instance)
   if T._packStyled==instance then return T end

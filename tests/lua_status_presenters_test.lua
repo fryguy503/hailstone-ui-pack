@@ -71,6 +71,11 @@ end
 local function plan(children,w,h)return node("Screen","Source",0,0,w or 100,h or 50)end
 local function instance()return{palette={text={1,1,1,1}},style={button={template="SkinButton"}},theme={TakeRightClick=function()event("consume")end}}end
 local R={}
+function R.DecalRect(n,b)
+  local offset,size,scale=n.fields.DecalOffset,n.fields.DecalSize,b.s or 1
+  return b.x+(offset and offset.X or 0)*scale,b.y+(offset and offset.Y or 0)*scale,
+    size and size.CX*scale or b.w,size and size.CY*scale or b.h
+end
 function R.PaintControl(screen,n,box,inst,opts)S.paint[#S.paint+1]={screen=screen,node=n,box=box,opts=opts}end
 function R.Animation(_,name,box,tint)S.animations[#S.animations+1]={name=name,box=box,tint=tint};return name~=nil and name~=""end
 function R.Draw(screen,p,inst,box,adapter)
@@ -643,6 +648,67 @@ do
 end
 
 -- Gem holder, actual spell-icon inset, cooldown, drag-to-hotbutton and source hit rectangle.
+-- The spell atlas has its own cell dimensions. A button may include a wide
+-- name field, a deliberately asymmetric inset, or a custom 32px icon sheet.
+do
+  for _,spec in ipairs({{108,24,0,0,24,24},{110,32,4,4,24,24},{128,32,0,0,32,32},
+      {36,26,11,1,24,24},{20,20,2,4,24,16}}) do
+    for _,scale in ipairs({1,1.25})do
+      reset();local bw,bh,x,y,cell,expected=table.unpack(spec)
+      local gem=node("SpellGem","CSPW_Spell0",0,0,bw,bh)
+      gem.fields={SpellIconOffsetX=x,SpellIconOffsetY=y,SpellGemDrawTemplate={Holder="Holder",Background="Back"}}
+      local inst=instance();inst.profile={spellGemCell={w=cell,h=cell}}
+      local b={x=10,y=20,w=bw*scale,h=bh*scale,s=scale}
+      S.gems.CSPW_Spell0={shown=true,tex={},u0=.5,v0=.125,u1=.59375,v1=.21875}
+      S.click=true;S.overlay=b.y+(y+expected/2)*scale
+      check(M.DrawControl("CastSpellWnd",gem,b,inst,R))
+      local image=S.images[1]
+      equal(image[2],b.x+x*scale);equal(image[3],b.y+y*scale)
+      equal(image[4]-image[2],expected*scale);equal(image[5]-image[3],expected*scale)
+      equal(image[6],.5);equal(image[7],.125);equal(image[8],.59375);equal(image[9],.21875)
+      equal(S.hit[1],b.x);equal(S.hit[2],b.y);equal(S.hit[3],bw*scale);equal(S.hit[4],bh*scale)
+      equal(events("gemClick")[1][3],"left")
+      local fill=events("fill")[1];equal(fill[2],image[2]);equal(fill[3],S.overlay)
+      equal(fill[4],image[4]);equal(fill[5],image[5])
+    end
+  end
+end
+-- A rectangular source gem well can be displayed with its matching atlas or
+-- the game's square fallback. Both keep the same full row-selectable area.
+do
+  for _,width in ipairs({24,36,48})do
+    reset();local n=node("SpellGem","CSPW_Spell0",0,0,36,28);local inst=instance()
+    inst.profile={spellGemCell={w=36,h=28}}
+    local cellHeight=width==24 and 24 or 28
+    S.gems.CSPW_Spell0={shown=true,tex={},u0=0,v0=0,u1=width/256,v1=cellHeight/256}
+    local box={x=100,y=200,w=36,h=28,s=1}
+    check(M.DrawControl("CastSpellWnd",n,box,inst,R))
+    local factor=math.min(36/width,28/cellHeight);local w,h=width*factor,cellHeight*factor
+    equal(S.images[1][2],100+(36-w)/2);equal(S.images[1][3],200+(28-h)/2)
+    equal(S.images[1][4]-S.images[1][2],w);equal(S.images[1][5]-S.images[1][3],h)
+    equal(S.hit[3],36);equal(S.hit[4],28)
+  end
+end
+-- Legacy buff/name rows often span several times the width of the spell
+-- icon. Rendering and overlays follow the authored decal; mouse stays full-row.
+do
+  for _,screen in ipairs({"BuffWindow","ShortDurationBuffWindow","TargetWindow"})do
+    for _,size in ipairs({{140,22,0,0,22,22},{25,27,1,1,23,25},{27,19,3,0,19,19},{24,24,2,2,20,20}})do
+      reset();local bw,bh,x,y,w,h=table.unpack(size);local scale=1.25
+      local n=node("Button","Buff0",0,0,bw,bh)
+      n.fields.DecalOffset={X=x,Y=y};n.fields.DecalSize={CX=w,CY=h}
+      local box={x=10,y=20,w=bw*scale,h=bh*scale,s=scale}
+      S.buffs[screen..":Buff0"]={11,21000,"Ward",true,1,"3"}
+      S.art={};S.right=true
+      check(M.DrawControl(screen,n,box,instance(),R))
+      local image=S.images[1];local side=math.min(w,h)
+      equal(image[2],box.x+(x+(w-side)*.5)*scale);equal(image[3],box.y+(y+(h-side)*.5)*scale)
+      equal(image[4]-image[2],side*scale);equal(image[5]-image[3],side*scale)
+      equal(S.hit[3],bw*scale);equal(S.hit[4],bh*scale)
+      equal(S.popup,"##source-buff-actions")
+    end
+  end
+end
 local function gemFixture()
   local n=node("SpellGem","CSPW_Spell0",0,0,40,32)
   n.fields={SpellIconOffsetX=8,SpellIconOffsetY=4,SpellGemDrawTemplate={Holder="Holder",Background="Back",Highlight="Highlight"}}

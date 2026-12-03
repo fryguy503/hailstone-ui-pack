@@ -327,6 +327,22 @@ local function texture(R,instance,value,box,u0,v0,u1,v1,tint)
     tint[1],tint[2],tint[3],tint[4] or 1)
   return true
 end
+-- The spell and gem sheets have square atlas pages. Their actual UV span
+-- determines the image aspect, even when a skin specifies a different-shaped
+-- well (e.g. QQ's 36x28 gems). Preserve every edge of the live spell's cell.
+local function fitSpellCell(box,u0,v0,u1,v1)
+  local uw,uh=math.abs((u1 or 1)-(u0 or 0)),math.abs((v1 or 1)-(v0 or 0))
+  if uw<=0 or uh<=0 or box.w<=0 or box.h<=0 then return false end
+  if uw*box.h>uh*box.w then
+    local h=box.w*uh/uw
+    box.y,box.h=box.y+(box.h-h)*.5,h
+    return true
+  elseif uw*box.h<uh*box.w then
+    local w=box.h*uw/uh
+    box.x,box.w=box.x+(box.w-w)*.5,w
+  end
+  return false
+end
 local function tooltip(screen,child,extra)
   local value=call("windows","ChildTooltip",screen,child) or ""
   if extra and extra~=""then value=value~="" and value.."\n"..extra or extra end
@@ -1523,9 +1539,22 @@ local function drawBuff(screen,node,box,instance,R,control)
   if nativeChecked==nil then paint.checked=fields.Checked==true end
   R.PaintControl(screen,node,box,instance,paint)
   R.Animation(instance,good and "BlueIconBackground"or "RedIconBackground",box,tint)
-  local tex,u0,v0,u1,v1=call("windows","ChildArt",screen,child,"decal")
-  local painted=texture(R,instance,tex,box,u0,v0,u1,v1,tint)
-  if not painted then caption(node,box,name or tostring(spell),instance.palette and instance.palette.text,"center")end
+  -- The outer button also owns the row's background, tooltip and mouse input.
+  -- The live spell texture uses the source's independently authored decal.
+  local icon=reads and reads.buffIconBox or {}
+  icon.s=box.s or 1
+  icon.x,icon.y,icon.w,icon.h=R.DecalRect(node,box)
+  if not fields.DecalSize or node.statusExtra=="buff" and (icon.w<=0 or icon.h<=0) then
+    local side=math.max(0,math.min(40*icon.s,box.x+box.w-icon.x,box.y+box.h-icon.y))
+    icon.w,icon.h=side,side
+  end
+  if icon.w>0 and icon.h>0 then
+    local tex,u0,v0,u1,v1=call("windows","ChildArt",screen,child,"decal")
+    fitSpellCell(icon,u0,v0,u1,v1)
+    if not texture(R,instance,tex,icon,u0,v0,u1,v1,tint)then
+      caption(node,box,name or tostring(spell),instance.palette and instance.palette.text,"center")
+    end
+  end
   local hover
   if not reads or reads.buffInteractive~=false then
     local _,wasHovered,active=hit(screen,child,box,nativeEnabled~=false,true,control.hitId)
@@ -1541,15 +1570,15 @@ local function drawBuff(screen,node,box,instance,R,control)
     end
   end
   local timer=ms and ms>=0 and ms<60000
-  if counter or limit or timer then
+  if icon.w>0 and icon.h>0 and (counter or limit or timer)then
     local overlay=reads and reads.buffOverlayBox or {}
-    overlay.x,overlay.y,overlay.w,overlay.h=box.x,box.y,box.w,12*(box.s or 1)
+    overlay.x,overlay.y,overlay.w,overlay.h=icon.x,icon.y,icon.w,math.min(icon.h,12*icon.s)
     if counter then
       local ink=reads and reads.buffCounterTint or {1,1,1,1}
       ink[1],ink[2],ink[3]=cr or 1,cg or 1,cb or 1
       caption(node,overlay,counter,ink,"right")
     end
-    overlay.y=box.y+math.max(0,box.h-overlay.h)
+    overlay.y=icon.y+icon.h-overlay.h
     if limit then caption(node,overlay,limit,buffLimitTint)end
     if timer then caption(node,overlay,math.floor(ms/1000),nil,"right")end
   end
@@ -1748,7 +1777,13 @@ local function drawGem(screen,node,box,instance,R,index)
   local scale=box.s or 1
   local ox,oy=number(f.SpellIconOffsetX)*scale,number(f.SpellIconOffsetY)*scale
   local icon=rec.icon
-  icon.x,icon.y,icon.w,icon.h,icon.s=box.x+ox,box.y+oy,math.max(1,box.w-2*ox),math.max(1,box.h-2*oy),scale
+  -- SpellIconOffset locates the upper left of one A_SpellGems atlas cell.
+  -- Wide spell-name buttons keep their full source artwork and input target.
+  local cell=instance.profile and instance.profile.spellGemCell
+  local w,h=cell and cell.w or 24,cell and cell.h or 24
+  w,h=(w>0 and w or 24)*scale,(h>0 and h or 24)*scale
+  local fit=math.max(0,math.min(1,(box.w-ox)/w,(box.h-oy)/h))
+  icon.x,icon.y,icon.w,icon.h,icon.s=box.x+ox,box.y+oy,w*fit,h*fit,scale
   local info=call("spells","GemInfo",screen,child,rec.info,icon.y,icon.y+icon.h)or EMPTY
   if info.shown==false then return true end
   R.Animation(instance,t.Holder,box)
@@ -1756,12 +1791,13 @@ local function drawGem(screen,node,box,instance,R,index)
   tint[1],tint[2],tint[3]=info.tintR or 1,info.tintG or 1,info.tintB or 1
   R.Animation(instance,t.Background,box,tint)
   rec.iconTint[4]=info.tintA or 1
-  texture(R,instance,info.tex,icon,info.u0,info.v0,info.u1,info.v1,rec.iconTint)
+  local fitHeight=fitSpellCell(icon,info.u0,info.v0,info.u1,info.v1)
+  if icon.w>0 and icon.h>0 then texture(R,instance,info.tex,icon,info.u0,info.v0,info.u1,info.v1,rec.iconTint)end
   local top,r,g,b,a=info.top,info.coolR,info.coolG,info.coolB,info.coolA
-  if info~=rec.info or info.overlay~=nil and top==nil then
+  if info~=rec.info or info.overlay~=nil and (top==nil or fitHeight)then
     top,r,g,b,a=call("spells","GemOverlay",screen,child,icon.y,icon.y+icon.h)
   end
-  if top and top<icon.y+icon.h then ui.DrawRectFilled(icon.x,math.max(icon.y,top),icon.x+icon.w,icon.y+icon.h,r or 0,g or 0,b or 0,a or .65)end
+  if icon.w>0 and top and top<icon.y+icon.h then ui.DrawRectFilled(icon.x,math.max(icon.y,top),icon.x+icon.w,icon.y+icon.h,r or 0,g or 0,b or 0,a or .65)end
   local reads=drawReads and drawReads.screen==screen and drawReads
   if reads and reads.castInteractive==false then return true end
   -- The native spell-gem model uses the same usable-gem state for both.
@@ -2028,7 +2064,7 @@ local function drawPrepared(screen,plan,instance,client,R)
   if reads then readPool[index]=nil
   else reads={shown={},enabled={},buffs={},gauges={},buffVisible={},results={},resultCount=0,
     childGauges={},groupMembers={},groupPaintBox={},gaugeView={},gaugeTint={0,0,0,1},extendedCaption={},
-    buffPaint={skipDecal=true,caption="",tint={1,1,1,1}},buffOverlayBox={},buffCounterTint={1,1,1,1}}end
+    buffPaint={skipDecal=true,caption="",tint={1,1,1,1}},buffIconBox={},buffOverlayBox={},buffCounterTint={1,1,1,1}}end
   reads.screen,reads.previous=screen,drawReads
   if screen=="ExtendedTargetWnd"then
     local s=state(instance,screen)

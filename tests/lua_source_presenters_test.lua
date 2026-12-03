@@ -182,6 +182,35 @@ eq(count("click"),0);eq(count("submit"),0)
 eq(P.InventorySlot({slot="inventory/Equip 0"}),0)
 eq(P.InventorySlot({slot="inventory/General 9"}),32)
 eq(P.InventorySlot({slot="inventory/General 10"}),nil)
+do
+  local shown,release=hs.UI.windows.ChildShown,ui.IsMouseReleased
+  local node={name="InvSlot13",type="InvSlot",slot="inventory/Equip 13"}
+  local value,reads,released=true,0,false
+  ui.IsMouseReleased=function()return released end
+  hs.UI.windows.ChildShown=function()reads=reads+1;return value end
+  local box={x=0,y=0,w=428,h=500,s=1}
+  local function draw(body)
+    return P.Draw("InventoryWindow",inventoryPlan,context.instance,box,{Draw=body},
+      {plan=inventoryPlan,frame=frame,absent={},width=428})
+  end
+  draw(function()
+    eq(B.Shown("InventoryWindow",node),true);eq(B.Shown("InventoryWindow",node),true);eq(reads,1)
+    value=false;P.Click("InventoryWindow",node)
+    eq(B.Shown("InventoryWindow",node),false);eq(reads,2)
+    return true
+  end)
+  value=true
+  draw(function()eq(B.Shown("InventoryWindow",node),true);eq(reads,3);return true end)
+  released=true
+  draw(function()
+    eq(B.Shown("InventoryWindow",node),true);value=false
+    eq(B.Shown("InventoryWindow",node),false);eq(reads,5);return true
+  end)
+  released=false
+  eq(pcall(draw,function()error("abort slot paint")end),false)
+  eq(P.Shown("InventoryWindow",node),nil)
+  hs.UI.windows.ChildShown,ui.IsMouseReleased=shown,release
+end
 eq(P.InventorySlot({slot=-1}),nil)
 eq(B.UseHostRect("ItemDisplayWindow",{name="IDW_ModButton"}),false)
 local enabled,checked,value,maximum=B.State("InventoryWindow",{name="IW_Destroy",fields={}})

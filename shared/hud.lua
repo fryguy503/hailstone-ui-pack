@@ -2,7 +2,11 @@
 -- Source control graphs supply authored bodies; richer client presentations
 -- keep their existing behavior and share this skin's frame/control helpers.
 local context = dofile("lib/pack_context.lua")
-local base = hs.UI.interfaces.LoadBase("lib/hud.lua")
+local previousImport=context.importingHud
+context.importingHud=true
+local ok,base=pcall(hs.UI.interfaces.LoadBase,"lib/hud.lua")
+context.importingHud=previousImport
+if not ok then error(base,0) end
 if base._skinContext == context then return base end
 base._skinContext = context
 local API, R, instance = hs.UI, context.renderer, context.instance

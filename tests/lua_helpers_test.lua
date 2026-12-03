@@ -98,6 +98,28 @@ run("checkbox returns and item identity remain original",function()
   local originals=0;for _,event in ipairs(S.events)do if event.kind=="original"then originals=originals+1 end end
   equal(originals,2,"reload does not call an earlier widget wrapper");equal(S.depth,0);equal(#S.logs,0)
 end)
+run("only the synchronous pack painter borrows widget arguments, with separate nested scopes",function()
+  local S,UI,context=widgets()
+  UI.Checkbox("Prior",true);UI.SliderInt("Next",1,0,10)
+  equal(S.decorations[1].opts.caption,"Prior");check(S.decorations[1].rect~=S.decorations[2].rect)
+  local renderer=context.renderer
+  local outerBox,outerOptions,nestedBox,lastBox,seen
+  renderer.DecorateWidget=function(_,kind,rect,opts)
+    if kind=="Checkbox" then
+      outerBox,outerOptions=rect,opts
+      UI.SliderInt("Nested",2,0,5)
+      equal(outerOptions.caption,"Flag");equal(outerOptions.fraction,nil);equal(outerBox.w,200)
+    elseif kind=="SliderInt" then
+      nestedBox=rect;equal(opts.caption,"Nested");equal(rect.w,140);seen=true
+    else
+      lastBox=rect;equal(opts.checked,nil);equal(opts.fraction,nil);equal(opts.valueText,nil)
+    end
+  end
+  renderer.BorrowWidgetArguments=renderer.DecorateWidget
+  UI.Checkbox("Flag",true);UI.Button("Save")
+  check(seen);check(outerBox~=nestedBox);equal(lastBox,outerBox)
+  equal(S.depth,0);equal(#S.logs,0)
+end)
 run("slider values control bounds formatting and outside caption are preserved",function()
   local S,UI,_,_,originalWindow=widgets();S.slider=7
   local value,changed=UI.SliderInt("Volume##stable",3,0,10,"%d dB")
@@ -438,6 +460,40 @@ run("standalone source status windows require session visibility plan and audite
   S.callbacks["Skin status windows"]=nil;S.callback=nil
   module("shared/source_windows.lua",E);equal(S.registrations,3);check(S.callbacks["Skin status windows"])
   S.shown={};local before=#S.calls;S.callback();equal(#S.calls,before);equal(UI.window,window)
+end)
+
+run("private HUD libraries defer independent reads, writes and iteration until use",function()
+  local context, fail, reads = nil, false, 0
+  local E=env({hs={UI={Supports=function()return true end}},dofile=function(path)
+    if path=="lib/pack_renderer.lua" then return {New=function()return {} end} end
+    if path=="lib/pack_profile.lua" then return {} end
+    equal(path,"lib/style.lua")
+    equal(context.importingHud,false,"a real import must bypass the deferred wrapper")
+    reads=reads+1
+    if fail then error("temporary style load failure") end
+    return {depth=0}
+  end})
+  context=module("shared/context.lua",E)
+  context.importingHud=true
+  local first,second,third=context.deferredHudLibrary("lib/style.lua"),
+    context.deferredHudLibrary("lib/style.lua"),context.deferredHudLibrary("lib/style.lua")
+  equal(reads,0)
+  fail=true
+  check(not pcall(function()return first.depth end))
+  equal(context.importingHud,true)
+  fail=false
+  first.depth=3
+  equal(first.depth,3)
+  equal(second.depth,0)
+  equal(reads,3)
+  local seen=0
+  for key,value in pairs(third) do equal(key,"depth");equal(value,0);seen=seen+1 end
+  equal(seen,1)
+  equal(reads,4)
+  second.depth=4
+  equal(first.depth,3)
+  equal(second.depth,4)
+  equal(context.importingHud,true)
 end)
 
 print(string.format("Lua helpers: %d cases, %d assertions passed",passed,assertions))

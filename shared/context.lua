@@ -8,5 +8,25 @@ assert(API and API.Supports("interfaces", "LoadBase"),
 local renderer = dofile("lib/pack_renderer.lua")
 local profile = dofile("lib/pack_profile.lua")
 local context = {renderer = renderer, profile = profile, instance = renderer.New(profile), paths = {}}
+-- Each inherited HUD imports private style and layout libraries. A HUD that
+-- never opens needs neither. Resolve on first use and retain that caller's
+-- original library, including its own Push/Pop stack and layout settings.
+function context.deferredHudLibrary(path)
+  local proxy={}
+  local function resolve()
+    local previous=context.importingHud
+    context.importingHud=false
+    local ok,library=pcall(dofile,path)
+    context.importingHud=previous
+    if not ok then error(library,0) end
+    setmetatable(proxy,{__index=library,__newindex=library,__pairs=function()return pairs(library)end})
+    return library
+  end
+  return setmetatable(proxy,{
+    __index=function(_,key)return resolve()[key]end,
+    __newindex=function(_,key,value)resolve()[key]=value end,
+    __pairs=function()return pairs(resolve())end,
+  })
+end
 rawset(_G, "hailstone_skin_context", context)
 return context

@@ -30,11 +30,11 @@ function B.PopPresenter(screen,owner)
 end
 
 function B.DrawControl(screen,node,box,instance,renderer)
-  local value=presenter(screen)
+  local value=screen==activeScreen and activePresenter or presenter(screen)
   return value and value.DrawControl and value.DrawControl(screen,node,box,instance,renderer)==true or false
 end
 function B.AfterControl(screen,node,box,instance,renderer)
-  local value=presenter(screen)
+  local value=screen==activeScreen and activePresenter or presenter(screen)
   if value and value.AfterControl then return value.AfterControl(screen,node,box,instance,renderer) end
 end
 
@@ -79,10 +79,9 @@ function B.Call(module, member, ...)
   local methods=API[module]
   local fn=methods and rawget(methods,member)
   -- Optional methods on older facades still use capability detection.
-  if type(fn)~="function" then fn=B.Function(module,member) end
-  if type(fn)=="function" then
-    return fn(...)
-  end
+  if type(fn)=="function" then return fn(...) end
+  fn=B.Function(module,member)
+  if fn then return fn(...) end
 end
 
 function B.Id(node) return tostring(node.name or node.item or "") end
@@ -93,13 +92,13 @@ function B.State(screen, node)
   local fields = node.fields or EMPTY
   if enabled == nil then enabled = fields.Enabled ~= false end
   if checked == nil then checked = fields.Checked == true end
-  local owner=presenter(screen)
+  local owner=screen==activeScreen and activePresenter or presenter(screen)
   if owner and owner.Enabled and owner.Enabled(screen,node)==false then enabled=false;action=false end
   return enabled, checked, value, count, action
 end
 
 function B.Shown(screen, node)
-  local owner=presenter(screen)
+  local owner=screen==activeScreen and activePresenter or presenter(screen)
   if owner and owner.Shown then
     local result=owner.Shown(screen,node)
     if result~=nil then return result end
@@ -136,7 +135,7 @@ function B.Gauge(screen, node)
   if fraction==nil then
     local kind=tonumber(node.gaugeEqType or node.eqType)
     if kind then
-      local owner=screen=="PlayerWindow" and presenter(screen)
+      local owner=screen=="PlayerWindow" and (screen==activeScreen and activePresenter or presenter(screen))
       if owner and owner.CharacterGauge then fraction,text,raw,r,g,b=owner.CharacterGauge(kind)
       else fraction,text,raw,r,g,b=B.Call("character","Gauge",kind) end
     end
@@ -144,11 +143,11 @@ function B.Gauge(screen, node)
   -- The host already converts special negative bands to their actual fill/tint.
   -- Only -1 means the gauge must draw nothing, including its track and caption.
   if raw == -1 then return nil, text or "", nil, raw end
-  return fraction or 0, text or "", r and {r, g, b, 1} or nil, raw
+  return fraction or 0,text or "", r and {r, g, b, 1} or nil, raw
 end
 
 function B.Click(screen, node, phase, outside)
-  local owner=presenter(screen)
+  local owner=screen==activeScreen and activePresenter or presenter(screen)
   if owner and owner.Click then
     local handled=owner.Click(screen,node,phase,outside)
     if handled~=nil then return handled end
@@ -172,7 +171,7 @@ function B.InventorySlot(value)
 end
 
 function B.Item(screen, node)
-  local owner=presenter(screen)
+  local owner=screen==activeScreen and activePresenter or presenter(screen)
   if owner and owner.Item then
     local handled,item=owner.Item(screen,node)
     if handled then return item end
@@ -186,7 +185,7 @@ function B.Item(screen, node)
 end
 
 function B.ItemClick(screen, node, phase, outside)
-  local owner=presenter(screen)
+  local owner=screen==activeScreen and activePresenter or presenter(screen)
   if owner and owner.ItemClick then
     local handled=owner.ItemClick(screen,node,phase,outside)
     if handled~=nil then return handled end
@@ -260,7 +259,7 @@ local keyboardActions={"DefaultControl","DefaultButton","CancelButton"}
 local valueAudits=setmetatable({},{__mode="k"})
 
 function B.Compatible(screen, plan, instance)
-  local value=presenter(screen)
+  local value=screen==activeScreen and activePresenter or presenter(screen)
   if value and value.CanDraw then return value.CanDraw(screen,plan,instance) end
   local audit=audits[screen]
   if not audit then
@@ -355,7 +354,7 @@ function B.Compatible(screen, plan, instance)
 end
 
 function B.Events(screen,node)
-  local value=presenter(screen)
+  local value=screen==activeScreen and activePresenter or presenter(screen)
   if value and value.Events then return value.Events(screen,node) end
   local audit=audits[screen]
   local rule=audit and (audit.controls or EMPTY)[B.Id(node)]
@@ -363,7 +362,7 @@ function B.Events(screen,node)
 end
 
 function B.Input(screen,node)
-  local value=presenter(screen)
+  local value=screen==activeScreen and activePresenter or presenter(screen)
   if value and value.Input then return value.Input(screen,node) end
   local audit=audits[screen]
   return audit and (audit.controls or EMPTY)[B.Id(node)]

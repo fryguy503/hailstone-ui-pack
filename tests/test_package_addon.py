@@ -53,6 +53,12 @@ class PackageTests(unittest.TestCase):
                 self.assertIn("ui/DuxaUI-stock/ui.ini", z.namelist())
                 self.assertIn("ui/default/lib/pregame.lua", z.namelist())
                 self.assertIn("ui/default/lib/pack_source_windows.lua", z.namelist())
+                menus = [n.removesuffix("/ui.ini") for n in z.namelist() if n.endswith("/ui.ini")]
+                for folder in menus:
+                    self.assertIn(folder + "/zz_pack.lua", z.namelist())
+                    self.assertIn(folder + "/lib/pack_renderer.lua", z.namelist())
+                    for helper in packager.INHERITED_HELPERS:
+                        self.assertEqual(folder + "/" + helper in z.namelist(), folder == "ui/default")
                 self.assertEqual(len([n for n in z.namelist() if n.endswith("/ui.ini")]), 20)
                 self.assertEqual(len([n for n in z.namelist() if n.endswith("/lib/pack_profile.lua")]), 20)
                 self.assertEqual(sum(n.endswith("/lib/layouts/index.lua") for n in z.namelist()), 20)
