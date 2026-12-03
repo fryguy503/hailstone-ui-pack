@@ -995,11 +995,13 @@ local function hotPlan(screen,plan,instance,R)
   if plan._packColorsNormalized and R and R.RetainLayout then R.RetainLayout(record.plan) end
   return record.plan
 end
+local playerChildCall=context.renderer and context.renderer.Bindings and context.renderer.Bindings.PlayerChildCall
 local function readShown(view,screen,node)
   local value=view.shown[node]
   if not value then value={};view.shown[node]=value end
   if value.revision~=view.revision then
-    local shown=call("windows","ChildShown",screen,id(node))
+    local read=(screen=="PlayerWindow" and playerChildCall) or call
+    local shown=read("windows","ChildShown",screen,id(node))
     value.shown=shown==nil and useSourceVisibility or shown
     value.revision=view.revision
   end

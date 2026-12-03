@@ -75,16 +75,58 @@ function B.Function(module, member)
   return type(t[member]) == "function" and t[member] or nil
 end
 
+-- On supporting clients the native model can identify authored controls that
+-- never override their XML properties. Character label/gauge reads stay live.
+local function noColor() end
+local function unset() return nil end
+local function notUnder() return false end
+local function noText() return "",false end
+local function noTooltip() return "" end
+local function noGauge() return nil,"" end
+local function defaultState() return true,nil,nil,nil,false end
+local playerDefaults={ChildArt=unset,ChildShown=unset,ChildColor=noColor,ChildGauge=noGauge,
+  ChildState=defaultState,ChildUnder=notUnder,ChildTooltip=noTooltip,Text=noText}
+local playerWindows=API.windows
+local classify=playerWindows and rawget(playerWindows,"ChildUsesModel")
+local playerReaders,authored,classified
+if type(classify)=="function" and classify("PlayerWindow","",playerWindows)==false then
+  -- Passing the active facade also verifies handlers installed before this file loaded.
+  playerReaders,authored,classified={},{},0
+  for member in pairs(playerDefaults) do playerReaders[member]=rawget(playerWindows,member) end
+end
+
+local function layoutOnly(child)
+  if type(child)~="string" then return false end
+  local known=authored[child]
+  if known~=nil then return known end
+  -- Stock skins use fewer than 100 Player IDs. Bound memory for generated IDs.
+  if classified>=256 then return false end
+  known=classify("PlayerWindow",child)==false
+  authored[child]=known
+  classified=classified+1
+  return known
+end
+
 function B.Call(module, member, ...)
   -- Capability checks use B.Function. Runtime calls use the current guarded
   -- facade entry directly, including any live hook dispatcher.
   local methods=API[module]
   local fn=methods and rawget(methods,member)
   -- Optional methods on older facades still use capability detection.
-  if type(fn)=="function" then return fn(...) end
+  if type(fn)=="function" then
+    if playerReaders and (...)=="PlayerWindow" and module=="windows" and methods==playerWindows
+        and rawget(methods,"ChildUsesModel")==classify and playerReaders[member]==fn then
+      local _,child=...
+      if layoutOnly(child) then return playerDefaults[member]() end
+    end
+    return fn(...)
+  end
   fn=B.Function(module,member)
   if fn then return fn(...) end
 end
+
+-- Player visibility is read in both the presenter and the renderer.
+B.PlayerChildCall=playerReaders and B.Call
 
 function B.Id(node) return tostring(node.name or node.item or "") end
 function B.Model(screen) return B.Call("windows", "ChildState", screen, "") ~= nil end
