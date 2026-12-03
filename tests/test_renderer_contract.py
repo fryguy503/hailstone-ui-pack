@@ -54,9 +54,8 @@ class RendererContractTest(unittest.TestCase):
             if required:
                 calls.update(re.findall(r'\{\s*"(\w+)"\s*,\s*"(\w+)"\s*\}', required[1]))
         self.assertGreater(len(calls), 20, "audit must include semantic action adapters")
-        # Older clients resolve the same pack PNG through InterfaceImage. The
-        # renderer fixtures exercise both that fallback and the optional API.
-        optional = {("assets", "InterfaceImageByHash")}
+        # Older clients use InterfaceImage and the scalar Player property reads.
+        optional = {("assets", "InterfaceImageByHash"), ("windows", "ChildUsesModel")}
         self.assertTrue(optional <= calls)
         if OPTIONAL_CLIENT:
             candidate = (Path(OPTIONAL_CLIENT) / "src/app/lua_ui_api.inc").read_text(encoding="utf-8")

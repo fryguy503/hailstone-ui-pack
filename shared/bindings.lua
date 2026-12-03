@@ -87,7 +87,7 @@ local function defaultState() return true,nil,nil,nil,false end
 local playerDefaults={ChildArt=unset,ChildShown=unset,ChildColor=noColor,ChildGauge=noGauge,
   ChildState=defaultState,ChildUnder=notUnder,ChildTooltip=noTooltip,Text=noText}
 local playerWindows=API.windows
-local classify=playerWindows and rawget(playerWindows,"ChildUsesModel")
+local classify=playerWindows and rawget(playerWindows,"ChildUsesModel") and B.Function("windows","ChildUsesModel")
 local playerReaders,authored,classified
 if type(classify)=="function" and classify("PlayerWindow","",playerWindows)==false then
   -- Passing the active facade also verifies handlers installed before this file loaded.
