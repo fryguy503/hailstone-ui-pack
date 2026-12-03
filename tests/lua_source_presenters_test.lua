@@ -124,6 +124,23 @@ do
   local titled={name="PlayerHP",eqType="1"}
   local alias={name="PlayerHP overlay",eqType="1"}
   eq(P.Draw("PlayerWindow",player,context.instance,box,{Draw=function(screen)
+    local view=P.FixedPlayerReads()
+    eq(type(view),"table")
+    P.AfterControl=function()end
+    eq(P.FixedPlayerReads(),nil)
+    P.AfterControl=nil
+    local control=P.DrawControl
+    P.DrawControl=function()return true end
+    eq(P.FixedPlayerReads(),nil)
+    P.DrawControl=control
+    view.paintingPlayer=true
+    eq(P.FixedPlayerReads(),nil)
+    eq(P.Draw("PlayerWindow",player,context.instance,box,{Draw=function()
+      eq(P.FixedPlayerReads(),nil)
+      return true
+    end}),true)
+    view.paintingPlayer=nil
+    eq(P.FixedPlayerReads(),view)
     eq(B.Gauge(screen,titled),.25);eq(B.Gauge(screen,alias),.25);eq(reads,1)
     eq(B.Shown(screen,titled),true);eq(B.Shown(screen,titled),true);eq(visibilityReads,1)
     eq(B.Shown(screen,{name="AuthoredHidden",fields={Visible=false}}),false)

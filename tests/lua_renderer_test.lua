@@ -606,6 +606,51 @@ run("passive fixed Group rows preserve clipping, input visibility and borrowed g
   R.PaintControl=previousPaint
   rawset(_G,"hailstone_skin_status_presenters",prior)
 end)
+run("Duxa fixed Player preserves underlay order, clipped gauges and live sibling input",function()
+  local instance=fixture({version=2,portable=1,windows={},images={},animations={},templates={}})
+  instance.profile.id="DuxaUI-stock"
+  local press=node("Button","Press",0,0,4,4)
+  local wrapper=node("Screen","GaugeClip",10,3,15,12)
+  local gauge=node("Gauge","LongGauge",-2,0,50,8)
+  wrapper.children={gauge}
+  local hidden=node("Label","HideLater")
+  local indicator=node("StaticAnimation","A_AttackIndicatorAnimTop")
+  local added=node("Label","ShowLater")
+  local root=plan(press,wrapper,hidden,indicator,added)
+  for _,n in ipairs({press,wrapper,gauge,hidden,indicator,added}) do n._packColorsNormalized=true end
+  R.RetainLayout(root)
+  local old=rawget(_G,"hailstone_skin_presenters")
+  local view={revision=1}
+  local sequence={}
+  local sdk={BorrowsDrawRects=true,CanDraw=function()return true end,Handles=function(s)return s=="PlayerWindow" end}
+  function sdk.FixedPlayerReads() if not view.paintingPlayer then return view end end
+  function sdk.DrawControl(_,n,rect)
+    sequence[#sequence+1]=n.name
+    if n==press then
+      S.visibleChildren.HideLater,S.visibleChildren.ShowLater=false,true
+      view.revision=view.revision+1
+    elseif n==gauge then sequence[#sequence+1]=tostring(rect.x).."/"..tostring(rect.w) end
+    rect.x=-1000
+    return n~=wrapper
+  end
+  rawset(_G,"hailstone_skin_presenters",sdk)
+  local function draw(at)
+    S.visibleChildren.HideLater,S.visibleChildren.ShowLater=true,false
+    sequence={}
+    check(R.Draw("PlayerWindow",root,instance,at,sdk))
+    return table.concat(sequence,",")
+  end
+  S.under.A_AttackIndicatorAnimTop=true
+  equal(draw(box),"A_AttackIndicatorAnimTop,Press,LongGauge,18/50")
+  equal(draw(box),"A_AttackIndicatorAnimTop,Press,LongGauge,18/50","borrowed painter rect survives mutation")
+  S.under.A_AttackIndicatorAnimTop=false
+  equal(draw({x=30,y=10,w=200,h=100,s=2}),"Press,LongGauge,46/100,A_AttackIndicatorAnimTop")
+  -- A caller replacing the root's authored list can register its new layout.
+  root.children={indicator,press}
+  R.RetainLayout(root)
+  equal(draw(box),"A_AttackIndicatorAnimTop,Press")
+  rawset(_G,"hailstone_skin_presenters",old)
+end)
 run("packaged target layer queries are confined to the live con indicator",function()
   local I=fixture({version=2,portable=1,windows={},images={},animations={},templates={}})
   local root=plan(node("Label","Label",0,0,15,15),node("StaticAnimation","A_TargetBoxStaticAnim1",0,0,15,15))

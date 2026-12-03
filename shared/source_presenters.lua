@@ -1336,6 +1336,7 @@ local function drawPlayerScope(screen,plan,instance,box,R)
   view.revision=view.revision+1
   activePlayer=view
   local ok,drawn,why=pcall(paintPlayer,screen,plan,instance,box,R)
+  view.paintingPlayer=nil
   activePlayer=view.parent
   view.parent=nil
   if #playerPool<4 then playerPool[#playerPool+1]=view end
@@ -1439,5 +1440,12 @@ function P.Tools(screen,title,body,size,s)
   end
   ui.End()
   if not success then error(why,0) end
+end
+do
+  local shown,drawControl=P.Shown,P.DrawControl
+  function P.FixedPlayerReads()
+    if activePlayer and not activePlayer.parent and not activePlayer.paintingPlayer and P.Shown==shown
+        and P.DrawControl==drawControl and not P.AfterControl and not P.FilterPaintPositions then return activePlayer end
+  end
 end
 return P

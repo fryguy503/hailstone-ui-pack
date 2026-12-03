@@ -2688,6 +2688,93 @@ do
   end
 end
 
+-- Duxa's Player HUD has four clipping screens around oversized gauge layers.
+-- Their fixed source geometry is safe to retain. Model reads, painters and
+-- input handlers still run for the current repaint.
+local paintDuxaPlayer
+do
+  local function slotFor(node)
+    local kind=node.type
+    if not node._packColorsNormalized then return nil end
+    local slot={node=node,indicator=sourceId(node):find("A_AttackIndicatorAnim",1,true)==1}
+    if kind=="Screen" then
+      local nested=retainedGroup(node)
+      local art=(node.art or EMPTY).drawTemplate
+      local template=(node.fields or EMPTY).DrawTemplate
+      if art and art~="" or template and template~="" or not nested or nested.flow or not nested.leaves
+          or #nested.source~=1 or nested.source[1].type~="Gauge" then return nil end
+      slot.child=slotFor(nested.source[1])
+      if not slot.child or slot.child.indicator then return nil end
+    elseif node.children and #node.children>0 then return nil
+    elseif kind~="Gauge" and kind~="Button" and kind~="Label" and kind~="StaticAnimation" then return nil end
+    return slot
+  end
+  local function prepare(root)
+    if root.flow or root.leaves then return false end
+    local slots={}
+    for i,node in ipairs(root.source) do
+      slots[i]=slotFor(node)
+      if not slots[i] then return false end
+    end
+    return slots
+  end
+  local function position(slot,parent)
+    sourceGeometry(slot.node,parent,slot)
+    slot.left,slot.top,slot.right,slot.bottom=clipBounds(slot.node,slot.x,slot.y,slot.w,slot.h,slot.s)
+    if slot.child then position(slot.child,slot) end
+  end
+  local function submit(slot,view,instance,generation)
+    if slot.w<=0 or slot.h<=0 or generation~=view.revision and not B.Shown("PlayerWindow",slot.node) then return end
+    ui.PushClipRect(slot.left,slot.top,slot.right,slot.bottom,true)
+    drawClipDepth=drawClipDepth+1
+    if slot.child then
+      -- The inner gauge's visibility belongs to this point in the draw.
+      submit(slot.child,view,instance,nil)
+    else
+      local rect=view.playerRect
+      rect.x,rect.y,rect.w,rect.h,rect.s=slot.x,slot.y,slot.w,slot.h,slot.s
+      paintNode(instance,"PlayerWindow",slot.node,rect)
+    end
+    ui.PopClipRect()
+    drawClipDepth=drawClipDepth-1
+  end
+  paintDuxaPlayer=function(instance,screen,plan,box)
+    local reader=layoutReader(screen,"FixedPlayerReads")
+    local view=reader and reader()
+    if not view or paintFilter or cullClipped or underlayPrefix~="A_AttackIndicatorAnim"
+        or R.PaintControl~=sourcePaintControl or R.Geometry~=sourceGeometry or B.UseHostRect~=sourceHostRect then
+      return children(instance,screen,plan,box)
+    end
+    local root=retainedGroup(plan)
+    if not root then return children(instance,screen,plan,box) end
+    local slots=root.playerSlots
+    if slots==nil then slots=prepare(root);root.playerSlots=slots end
+    if not slots then return children(instance,screen,plan,box) end
+    view.paintingPlayer=true
+    if not view.playerRect then view.playerRect={} end
+    if slots.x~=box.x or slots.y~=box.y or slots.w~=box.w or slots.h~=box.h or slots.s~=box.s then
+      for _,slot in ipairs(slots) do position(slot,box) end
+      slots.x,slots.y,slots.w,slots.h,slots.s=box.x,box.y,box.w,box.h,box.s
+    end
+    -- Nested source layouts choose visible siblings before resolving their
+    -- underlays. An input handler can still hide a later sibling immediately.
+    local generation=view.revision
+    for _,slot in ipairs(slots) do slot.visible=B.Shown(screen,slot.node) end
+    local hasUnder=false
+    for _,slot in ipairs(slots) do
+      slot.under=slot.visible and slot.indicator and underlay(screen,slot.node)
+      hasUnder=hasUnder or slot.under
+    end
+    if hasUnder then
+      for _,slot in ipairs(slots) do if slot.under then submit(slot,view,instance,generation) end end
+    end
+    for _,slot in ipairs(slots) do
+      if slot.visible and not slot.under then submit(slot,view,instance,generation) end
+    end
+    view.paintingPlayer=nil
+  end
+end
+
 function R.Draw(screen,plan,instance,target,adapter,skipPaint,viewport)
   local ok,why
   if adapter~=nil then
@@ -2734,7 +2821,9 @@ function R.Draw(screen,plan,instance,target,adapter,skipPaint,viewport)
   cullClipped=adapter and adapter.CullClipped
   viewport=viewport or target
   clipLeft,clipTop,clipRight,clipBottom=viewport.x,viewport.y,viewport.x+viewport.w,viewport.y+viewport.h
-  local success,drawError=presenterCall(screen,screen=="GroupWindow" and paintGroup or children,instance,screen,plan,target)
+  local paint=screen=="GroupWindow" and paintGroup or children
+  if screen=="PlayerWindow" and instance.profile.id=="DuxaUI-stock" then paint=paintDuxaPlayer end
+  local success,drawError=presenterCall(screen,paint,instance,screen,plan,target)
   paintFilter,borrowDrawRects,paintProvider=outerPaintFilter,outerBorrowed,outerPositions
   underlayPrefix,cullClipped=prefix,cull
   clipLeft,clipTop,clipRight,clipBottom=left,top,right,bottom
