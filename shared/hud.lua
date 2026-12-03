@@ -64,7 +64,9 @@ local function managed(fn,...)
   if type(scope)=="function" then return finishManaged(previous,pcall(scope,fn,...)) end
   return finishManaged(previous,pcall(fn,...))
 end
-local function finishSource(previous,ok,...)
+local function finishSource(previous,adapter,ok,...)
+  adapter.busy=false
+  adapter.body=nil
   context.sourceManagedPanel=previous
   if not ok then error((...),0) end
   return ...
@@ -87,10 +89,6 @@ local function fit(w,h,s)
   return math.max(1/s,w*ratio),math.max(1/s,h*ratio),ratio
 end
 
--- Presenters and the renderer consume these rectangles during the draw.
--- Nested windows borrow a separate slot. The inherited HUD options are kept
--- independent because the base retains them for its movement/resize state.
-local drawScratch,drawDepth={},0
 local function drawSource(scratch,screen,title,appearance,presenter,options,opts,layout,current,fields,
     designW,designH,x,y,w,h,sourceScale)
   local outer=scratch.outer
@@ -116,6 +114,7 @@ local function drawSource(scratch,screen,title,appearance,presenter,options,opts
   end
   if not current() or opts.rolled then return end
   local client=scratch.client
+  client.viewport=nil
   client.x,client.y,client.s=x+insets.left,y+insets.top,sourceScale
   client.w=math.max(1,w-insets.left-insets.right)
   client.h=math.max(1,h-insets.top-insets.bottom)
@@ -130,6 +129,9 @@ local function drawSource(scratch,screen,title,appearance,presenter,options,opts
       virtualW=math.max(virtualW,(cw or 0)*sourceScale)
       virtualH=math.max(virtualH,(ch or 0)*sourceScale)
     end
+    local viewport=scratch.viewport
+    viewport.x,viewport.y,viewport.w,viewport.h=client.x,client.y,client.w,client.h
+    client.viewport=viewport
     ui.SetCursorScreenPos(client.x,client.y)
     child=true
     local visible=ui.BeginChild("##source-client",client.w,client.h,false,
@@ -159,6 +161,136 @@ local function drawSource(scratch,screen,title,appearance,presenter,options,opts
   if instance.messages then instance.messages["presenter:"..screen]=nil end
 end
 
+-- HUD keeps the resize options on its window state. Each registered screen
+-- therefore owns its adapter, including the functions that read its current
+-- options. Nested draws of the same screen get a separate adapter.
+local adapters,adapterCount={},0
+local drawScratch,drawDepth={},0
+local function newAdapter(screen)
+  local a={opts={},minimum={},layout={}}
+  local opts=a.opts
+  function a.defaultSize() return a.plan.rect.w,a.plan.rect.h end
+  function a.size(s)
+    if not a.bodyOnlySize then a.originalSize(s) end
+    if a.presenter.Size then
+      a.designW,a.designH=a.presenter.Size(screen,a.plan,instance,R,a.drawLayout)
+    end
+    local w,h
+    w,h,a.sourceFit=fit(math.max(1,a.designW),math.max(1,a.designH),s)
+    opts.titleHeight=a.titleHeight*a.sourceFit
+    return w,h
+  end
+  function a.resize(w,h)
+    return a.presenter.Resize(screen,a.plan,instance,R,w/a.sourceFit,h/a.sourceFit)
+  end
+  function a.place(W,H,w,h,s)
+    local x,y=(a.plan.rect.x or 0)*s,(a.plan.rect.y or 0)*s
+    if a.options.place then return a.options.place(W,H,w,h,s,x,y) end
+    return x,y
+  end
+  function a.menu(...)
+    if a.options.menu then a.options.menu(...) end
+    if a.hasBody and ui.MenuItem("Client tools...") then source.OpenTools(screen) end
+  end
+  function a.current(closed)
+    if closed or a.hostShown==true and API.windows.Shown(screen)==false then a.retired=true end
+    if a.retired then R.TrackWindow(screen,false,instance) end
+    return not a.retired
+  end
+  function a.authored(x,y,w,h,s)
+    if not a.current() then return end
+    context.sourceManagedPanel=false
+    a.options.rolled=opts.rolled
+    local scale=s*a.sourceFit
+    local uiScale=ui.GetIO().uiScale or 1
+    ui.SetWindowFontScale(scale/uiScale)
+    drawDepth=drawDepth+1
+    local scratch=drawScratch[drawDepth]
+    if not scratch then
+      scratch={outer={},client={},chrome={},viewport={}}
+      drawScratch[drawDepth]=scratch
+    end
+    local ok,why=pcall(drawSource,scratch,screen,a.title,a.plan,a.presenter,a.options,opts,a.drawLayout,
+      a.current,a.fields,a.designW,a.designH,x,y,w,h,scale)
+    drawDepth=drawDepth-1
+    ui.SetWindowFontScale(s/uiScale)
+    if not ok then error(why,0) end
+    if a.current() then source.Tools(screen,a.title,a.body,a.originalSize,s) end
+  end
+  return a
+end
+
+local function sourceWindow(screen,title,plan,presenter,hostShown,options,body)
+  local a=adapters[screen]
+  if not a or a.busy then
+    a=newAdapter(screen)
+    -- Keep a bounded number of window identities even when an addon generates
+    -- new names. Resize callbacks always refer to their own window.
+    if not adapters[screen] and adapterCount<192 then
+      adapters[screen]=a
+      adapterCount=adapterCount+1
+    end
+  end
+  a.title,a.plan,a.presenter,a.hostShown=title,plan,presenter,hostShown
+  a.options,a.body,a.retired=options,body,false
+  a.hasBody=body~=nil
+  a.designW,a.designH,a.sourceFit=plan.rect.w,plan.rect.h,1
+  a.originalSize=options.size or a.defaultSize
+  a.bodyOnlySize=options.bodyOnlySize==true or presenter.BodyOnlySize and presenter.BodyOnlySize(screen)
+  a.fields=plan.fields or EMPTY
+  a.drawLayout=presenter==source and a.layout or nil
+  a.layout.plan=nil
+  a.titleHeight=R.ChromeInsets(plan,instance,1).titleHeight
+  local opts=a.opts
+  for k in pairs(opts) do opts[k]=nil end
+  for k,v in pairs(options) do opts[k]=v end
+  opts.size,opts.place,opts.menu=a.size,a.place,a.menu
+  opts.fit,opts.grow,opts.panel=false,fit,false
+  opts.onClose=nil -- source chrome owns the close control
+  opts.titleHeight=a.titleHeight
+  opts.rollup=opts.rollup and a.titleHeight>0
+  if presenter.Resize and opts.onResize then opts.onResize=a.resize end
+  if a.fields.Style_Sizable==false then opts.resizable=nil end
+  if opts.resizable then
+    a.minimum[1]=math.min(plan.rect.w,opts.resizable[1])
+    a.minimum[2]=math.min(plan.rect.h,opts.resizable[2])
+    opts.resizable=a.minimum
+  end
+  presentationPath(screen,"source")
+  local previous=context.sourceManagedPanel
+  context.sourceManagedPanel=true
+  a.busy=true
+  return finishSource(previous,a,pcall(managed,nativeWindow,screen,title,opts,a.authored))
+end
+
+local adaptedScopes,adaptedDepth={},0
+local function newAdaptedScope()
+  local a={rect={},outer={},frame={alpha=1,frameOnly=true},chrome={alpha=1}}
+  function a.draw(x,y,w,h,s)
+    local r=a.rect
+    r.x,r.y,r.w,r.h,r.s=x,y,w,h,s
+    if a.dialog then
+      local outer=a.outer
+      outer.x,outer.y=ui.GetWindowPos()
+      outer.w,outer.h=ui.GetWindowSize()
+      outer.s=s
+      ui.PushClipRect(outer.x,outer.y,outer.x+outer.w,outer.y+outer.h,false)
+      local ok,why=pcall(R.Chrome,instance,outer,a.frame)
+      ui.PopClipRect()
+      if not ok then error(why,0) end
+    end
+    R.Chrome(instance,r,a.chrome)
+    if a.plan and R.Draw(a.screen,a.plan,instance,r) then return end
+    if a.body then return a.body(x,y,w,h,s) end
+  end
+  return a
+end
+local function finishAdapted(a,ok,...)
+  adaptedDepth=adaptedDepth-1
+  a.body,a.plan=nil,nil
+  if not ok then error((...),0) end
+  return ...
+end
 local function bridge(original, kind)
   return function(screen, title, options, body)
     options = options or {}
@@ -197,78 +329,7 @@ local function bridge(original, kind)
       end
     end
     if presenter and sourceChrome then
-      local opts={};for key,value in pairs(options) do opts[key]=value end
-      local layout=presenter==source and {} or nil
-      local originalSize=options.size or function() return appearance.rect.w,appearance.rect.h end
-      local fields=appearance.fields or EMPTY
-      local designW,designH,sourceFit=appearance.rect.w,appearance.rect.h,1
-      local initialInsets=R.ChromeInsets(appearance,instance,1)
-      opts.size=function(s)
-        -- Some bases can limit preparation to their own body. Client tools
-        -- still calls the original size before drawing that body.
-        if options.bodyOnlySize~=true then originalSize(s) end
-        if presenter.Size then designW,designH=presenter.Size(screen,appearance,instance,R,layout)
-        else designW,designH=appearance.rect.w,appearance.rect.h end
-        local w,h;w,h,sourceFit=fit(math.max(1,designW),math.max(1,designH),s)
-        opts.titleHeight=initialInsets.titleHeight*sourceFit
-        return w,h
-      end
-      opts.fit=false -- the selected source's outer rectangle is its initial size
-      opts.grow=fit -- fit saved sizes without rewriting them
-      if presenter.Resize and opts.onResize then
-        opts.onResize=function(w,h) return presenter.Resize(screen,appearance,instance,R,w/sourceFit,h/sourceFit) end
-      end
-      opts.panel=false
-      opts.onClose=nil -- the source close box below owns its art and hit rectangle
-      opts.titleHeight=initialInsets.titleHeight
-      opts.rollup=opts.rollup and initialInsets.titleHeight>0
-      opts.place=function(W,H,w,h,s)
-        local x,y=(appearance.rect.x or 0)*s,(appearance.rect.y or 0)*s
-        if options.place then return options.place(W,H,w,h,s,x,y) end
-        return x,y
-      end
-      if fields.Style_Sizable==false then opts.resizable=nil end
-      if opts.resizable then
-        opts.resizable={math.min(appearance.rect.w,opts.resizable[1]),math.min(appearance.rect.h,opts.resizable[2])}
-      end
-      local oldMenu=options.menu
-      opts.menu=function(...)
-        if oldMenu then oldMenu(...) end
-        if body and ui.MenuItem("Client tools...") then source.OpenTools(screen) end
-      end
-      presentationPath(screen,"source")
-      local retired=false
-      local function current(closed)
-        if closed then retired=true end
-        if hostShown==true and API.windows.Shown(screen)==false then retired=true end
-        if retired and screen then R.TrackWindow(screen,false,instance) end
-        return not retired
-      end
-      local function authored(x,y,w,h,s)
-        if not current() then return end
-        context.sourceManagedPanel=false -- the inherited outer panel has already been skipped
-        options.rolled=opts.rolled
-        local sourceScale=s*sourceFit
-        local io=ui.GetIO()
-        ui.SetWindowFontScale(sourceScale/(io.uiScale or 1))
-        drawDepth=drawDepth+1
-        local scratch=drawScratch[drawDepth]
-        if not scratch then
-          scratch={outer={},client={},chrome={}}
-          drawScratch[drawDepth]=scratch
-        end
-        local success,failure=pcall(drawSource,scratch,screen,title,appearance,presenter,options,opts,layout,current,fields,
-          designW,designH,x,y,w,h,sourceScale)
-        drawDepth=drawDepth-1
-        -- Chrome, glyphs and source hit rectangles share one effective scale.
-        -- The separate Client tools body keeps its inherited font/geometry scale.
-        ui.SetWindowFontScale(s/(io.uiScale or 1))
-        if not success then error(failure,0) end
-        if current() then source.Tools(screen,title,body,originalSize,s) end
-      end
-      local previous=context.sourceManagedPanel
-      context.sourceManagedPanel=true
-      return finishSource(previous,pcall(managed,nativeWindow,screen,title,opts,authored))
+      return sourceWindow(screen,title,appearance,presenter,hostShown,options,body)
     end
     local opts = options
     if plan and plan.rect and plan.rect.w and plan.rect.h then
@@ -281,25 +342,13 @@ local function bridge(original, kind)
     local selected = art.drawTemplate
     if not selected or selected=="" then selected=art.template end
     if selected=="" then selected=nil end
-    local function draw(x,y,w,h,s)
-      local rect={x=x,y=y,w=w,h=h,s=s}
-      if kind=="dialog" then
-        local wx,wy=ui.GetWindowPos()
-        local ww,wh=ui.GetWindowSize()
-        ui.PushClipRect(wx,wy,wx+ww,wy+wh,false)
-        R.Chrome(instance,{x=wx,y=wy,w=ww,h=wh,s=s},
-          {alpha=1,template=selected,frameOnly=true})
-        ui.PopClipRect()
-      end
-      R.Chrome(instance,rect,{alpha=1,template=selected,backgroundOnly=kind=="dialog"})
-      if plan then
-        local drawn, reason = R.Draw(screen,plan,instance,rect)
-        if drawn then return end
-        why=reason
-      end
-      if body then return body(x,y,w,h,s) end
-    end
-    return managed(original,screen,title,opts,draw)
+    adaptedDepth=adaptedDepth+1
+    local a=adaptedScopes[adaptedDepth]
+    if not a then a=newAdaptedScope();adaptedScopes[adaptedDepth]=a end
+    a.screen,a.plan,a.body,a.dialog=screen,plan,body,kind=="dialog"
+    a.chrome.template,a.frame.template=selected,selected
+    a.chrome.backgroundOnly=a.dialog
+    return finishAdapted(a,pcall(managed,original,screen,title,opts,a.draw))
   end
 end
 base.Window = bridge(base.Window,"window")

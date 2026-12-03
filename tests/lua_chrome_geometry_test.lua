@@ -97,7 +97,7 @@ end)
 run("one complete source frame paints before reserved title content",function()
  local I=fixture();local p={art={drawTemplate="Window"},fields={Style_Titlebar=true,Style_Border=true,Style_Closebox=true}}
  local m=R.WindowChrome(p,"A source title",box,I,{closeHovered=true,closePressed=true})
- equal(m.top,18);equal(#texts,1);drawn("closePH");noDraw("close");equal(fills,1)
+ equal(m.top,18);equal(#texts,1);drawn("closePH");noDraw("close");equal(fills,0)
  bounds("titleL",100,200,12,18);bounds("closePH",280,204,10,10)
  equal(texts[1][2],203);equal(clipHistory[#clipHistory][1],112);equal(clipHistory[#clipHistory][3],270)
 end)
@@ -134,6 +134,29 @@ run("available background cannot conceal a missing frame fallback",function()
  local I,index=fixture();index.templates.Window.fields.Border="missing"
  R.WindowChrome({fields={Style_Titlebar=false}},"",box,I)
  drawn("background");equal(borders,1);check(I.messages["frame-art"])
+end)
+run("source image alpha reaches the scene and a missing backdrop still gets a fill",function()
+ local I,index=fixture()
+ local p={fields={Style_Titlebar=false,Style_Border=false}}
+ R.WindowChrome(p,"",box,I)
+ drawn("background");equal(fills,0)
+ index.templates.Window.fields.Background="missing"
+ R.WindowChrome(p,"",box,I);equal(fills,1)
+end)
+run("an explicitly blank HUD caption keeps its short authored title strip",function()
+ local I,index,_,art=fixture()
+ I.profile={emptyHudCaptions={GroupWindow=true}}
+ index.templates.Title.fields={Middle=art("handle",4,3)}
+ local p={item="GroupWindow",text="",fields={Style_Titlebar=true}}
+ local metrics=R.WindowChrome(p,"Group",box,I)
+ equal(metrics.titleHeight,3);equal(#texts,0);drawn("handle")
+ p.text="Party"
+ R.WindowChrome(p,"Group",box,I);equal(texts[1][7],"Party")
+ p.item="ChatWindow";p.text=""
+ R.WindowChrome(p,"Guild chat",box,I);equal(texts[2][7],"Guild chat")
+ p.item="TargetWindow";p.text="Targets"
+ R.WindowChrome(p,"Target",box,I);equal(texts[3][7],"Targets")
+ R.WindowChrome(p,"Custom target",box,I);equal(texts[4][7],"Custom target")
 end)
 run("title draw exceptions cannot leak font or clip stacks",function()
  local I=fixture();local original=ui.DrawText;ui.DrawText=function()error("synthetic title failure")end

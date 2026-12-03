@@ -234,6 +234,53 @@ run("retained flat groups preserve live visibility and underlay order",function(
   api.windows.ClickChild=original
 end)
 
+run("flat source flows preserve mutable visibility and conditional underlay order",function()
+  local I=fixture({version=2,portable=1,windows={},images={},animations={},templates={}})
+  local old=rawget(_G,"hailstone_skin_model_presenters")
+  local originalUnder=api.windows.ChildUnder
+  local queries,draws,hidden,hideOnFirst,under={},{},false,false,false
+  local adapter={BorrowsDrawRects=true,CanDraw=function()return true end,Handles=function()return true end}
+  function adapter.Shown(_,n)
+    if n.type~="Label" then return nil end
+    queries[#queries+1]=n.name
+    return not (n.name=="Second" and hidden)
+  end
+  function adapter.DrawControl(_,n,at)
+    if n.type~="Label" then return nil end
+    draws[#draws+1]={id=n.name,x=at.x,rect=at}
+    if hideOnFirst and n.name=="First" then hidden=true end
+    return true
+  end
+  rawset(_G,"hailstone_skin_model_presenters",adapter)
+  api.windows.ChildUnder=function(_,id)return under and id=="A_TargetBoxStaticAnim2"end
+  local function layout(last)
+    local tiles=node("TileLayoutBox","Tiles",0,0,120,50)
+    tiles.children={node("Label","First",0,0,20,12),node("Label","Second",0,0,20,12),node("Label",last,0,0,20,12)}
+    local root=plan(tiles);R.RetainLayout(root)
+    return root
+  end
+  local root=layout("Last")
+  hideOnFirst=true
+  R.Draw("TargetWindow",root,I,box,adapter)
+  equal(table.concat(queries,","),"First,Second,Last,First,Second,Last")
+  equal(#draws,2);equal(draws[1].id,"First");equal(draws[2].id,"Last")
+  local prior=draws[2].x
+  equal(draws[1].rect,draws[2].rect,"each owned leaf uses the same synchronous paint rectangle")
+  queries,draws={},{}
+  R.Draw("TargetWindow",root,I,box,adapter)
+  equal(table.concat(queries,","),"First,Second,Last,First,Last")
+  check(draws[2].x<prior,"the hidden second tile releases its space on the next paint")
+  root=layout("A_TargetBoxStaticAnim2");hidden,hideOnFirst,under=false,false,true
+  queries,draws={},{}
+  R.Draw("TargetWindow",root,I,box,adapter)
+  equal(draws[1].id,"A_TargetBoxStaticAnim2");equal(draws[2].id,"First")
+  under=false;draws={}
+  R.Draw("TargetWindow",root,I,box,adapter)
+  equal(draws[1].id,"First");equal(draws[3].id,"A_TargetBoxStaticAnim2")
+  api.windows.ChildUnder=originalUnder
+  rawset(_G,"hailstone_skin_model_presenters",old)
+end)
+
 run("spell and hotbutton draws reuse host records and keep fresh values",function()
   local I=fixture()
   local gem=plan(node("SpellGem","Gem",5,6,28,18))
@@ -395,9 +442,69 @@ run("synchronous source draws reuse placements across frames and keep clips loca
   rawset(_G,"hailstone_skin_model_presenters",original)
   R.WindowChrome=previous
 end)
+run("passive status clipping preserves overflowing captions and active children",function()
+  local I=fixture({version=2,portable=1,windows={},images={},animations={},templates={}})
+  local panel=node("Screen","Panel",20,0,70,40)
+  panel.children={node("Label","Visible",0,1,8,9),node("Label","Outside",60,1,10,8),
+    node("Gauge","Caption",59,2,9,9,{TextOffsetX=-18}),
+    node("Label","Held",64,3,9,9),node("Gauge","Far",80,2,9,9,{TextOffsetX=-2})}
+  local root=plan(panel);R.RetainLayout(root)
+  local seen,queried,under={},{},0
+  local oldVisible,oldUnder=api.windows.ChildShown,api.windows.ChildUnder
+  api.windows.ChildShown=function(_,id)queried[id]=(queried[id] or 0)+1;return true end
+  api.windows.ChildUnder=function()under=under+1;return false end
+  local adapter={BorrowsDrawRects=true,CanDraw=function()return true end,
+    Handles=function(screen)return screen=="ExtendedTargetWnd"end,
+    CullClipped=function(_,n)return n.name~="Held" and n.type~="Screen" end,
+    DrawControl=function(_,n)if n.type~="Screen" then seen[n.name]=true;return true end end}
+  local previous=rawget(_G,"hailstone_skin_status_presenters")
+  rawset(_G,"hailstone_skin_status_presenters",adapter)
+  check(R.Draw("ExtendedTargetWnd",root,I,box,adapter,nil,{x=25,y=20,w=52,h=40,s=1}))
+  check(seen.Visible);check(seen.Caption,"caption reaches the scroll viewport");check(seen.Held)
+  equal(seen.Outside,nil);equal(seen.Far,nil)
+  equal(queried.Outside,nil,"offscreen absolute leaves need no model reads")
+  equal(queried.Far,nil);equal(queried.Visible,1);equal(under,0,"extended targets use source layering")
+  rawset(_G,"hailstone_skin_status_presenters",previous)
+  api.windows.ChildShown,api.windows.ChildUnder=oldVisible,oldUnder
+end)
+run("packaged target layer queries are confined to the live con indicator",function()
+  local I=fixture({version=2,portable=1,windows={},images={},animations={},templates={}})
+  local root=plan(node("Label","Label",0,0,15,15),node("StaticAnimation","A_TargetBoxStaticAnim1",0,0,15,15))
+  R.RetainLayout(root)
+  local seen,queries={},0
+  local old=api.windows.ChildUnder
+  api.windows.ChildUnder=function(_,id)equal(id,"A_TargetBoxStaticAnim1");queries=queries+1;return S.indicator end
+  local adapter={BorrowsDrawRects=true,CanDraw=function()return true end,Handles=function()return true end,
+    DrawControl=function(_,n)seen[#seen+1]=n.name;return true end}
+  local previous=rawget(_G,"hailstone_skin_status_presenters")
+  rawset(_G,"hailstone_skin_status_presenters",adapter)
+  S.indicator=true;R.Draw("TargetWindow",root,I,box,adapter)
+  S.indicator=false;R.Draw("TargetWindow",root,I,box,adapter)
+  equal(queries,2);equal(table.concat(seen,"/"),"A_TargetBoxStaticAnim1/Label/Label/A_TargetBoxStaticAnim1")
+  rawset(_G,"hailstone_skin_status_presenters",previous);api.windows.ChildUnder=old
+end)
 run("disabled buttons cannot act",function()
   local I=fixture();S.states.Save={enabled=false};S.click["##pack:Save"]=true;S.mouse[1]={["##pack:Save"]=true}
   check(R.Draw("Test",plan(node("Button","Save")),I,box));equal(#actions("windows","ClickChild"),0)
+end)
+run("source button captions follow authored state colors and live overrides",function()
+  local I=fixture()
+  local n=node("Button","Follow",0,0,45,16,{
+    UseCustomMouseoverColor=true,UseCustomPressedColor=true,UseCustomDisabledColor=true})
+  n.colors={TextColor={0,1,0,1},MouseoverColor={1,1,1,1},PressedColor={1,0,0,1},DisabledColor={0,0,1,1}}
+  local function expect(enabled,hover,pressed,r,g,b)
+    S.states.Follow={enabled=enabled};S.hover=hover;S.active["##pack:Follow"]=pressed;S.texts={}
+    R.DrawButton("GroupWindow",n,box,I)
+    local text=S.texts[1];equal(text[7],"Follow");equal(text[3],r);equal(text[4],g);equal(text[5],b)
+  end
+  expect(true,false,false,0,1,0);expect(true,true,false,1,1,1)
+  expect(true,true,true,1,0,0);expect(false,true,false,0,0,1)
+  n.fields.UseCustomMouseoverColor=false;expect(true,true,false,0,1,0)
+  local old=api.windows.ChildColor
+  api.windows.ChildColor=function(_,_,part)if part=="hover" then return .2,.4,.6 end end
+  expect(true,true,false,.2,.4,.6)
+  api.windows.ChildColor=old
+  n.colors.TextColor=nil;expect(true,false,false,table.unpack(I.palette.text,1,3))
 end)
 run("buttons act on the exact instance",function()
   local I=fixture();S.click["##pack:Save"]=true
@@ -688,6 +795,37 @@ run("gauge fill trims pixels and UVs without introducing a clip command",functio
   equal(S.draws[1][3],26);equal(S.draws[1][5],28)
   equal(S.draws[1][7],6/32);equal(S.draws[1][9],8/32)
   for _,event in ipairs(S.events)do check(event.kind~="clip","remaining clipping belongs to the host control") end
+end)
+run("authored three-piece gauges preserve caps and crop the live center",function()
+  local animations={}
+  for name,size in pairs({Left={0,32},Right={32,2},Track={34,120},Fill={34,120},Outer={0,154}})do
+    animations[name]={frames={{image="Sheet",rect={x=size[1],y=0,w=size[2],h=31}}}}
+  end
+  local I=fixture({version=2,windows={},images={Sheet={path="sheet"}},animations=animations,templates={}})
+  S.assetInfo={sheet={"sheet",256,32}}
+  local n=node("Gauge","Gauge1",0,0,156,31,{GaugeOffsetX=2,DrawLinesFill=true})
+  local art={EndCapLeft="Left",EndCapRight="Right",Background="Track",Fill="Fill",Lines="Outer",LinesFill="Fill"}
+  n.art.drawTemplate=art
+  local function sample(w,scale,fraction)
+    local box={x=10,y=20,w=w,h=31*scale,s=scale}
+    S.draws={};R.PaintControl("GroupWindow",n,box,I,{fraction=fraction,caption=""})
+    return S.draws
+  end
+  local draws=sample(156,1,.5)
+  equal(#draws,6);equal(draws[1][2],44);equal(draws[1][4],164)
+  equal(draws[2][2],44);equal(draws[2][4],104);equal(draws[2][6],34/256);equal(draws[2][8],94/256)
+  equal(draws[3][2],44);equal(draws[3][4],104,"fill overlay uses the center")
+  equal(draws[4][2],12);equal(draws[4][4],166,"full-width overlay retains its position")
+  equal(draws[5][2],12);equal(draws[5][4],44);equal(draws[6][2],164);equal(draws[6][4],166)
+  draws=sample(400,2,.25)
+  equal(draws[1][2],78);equal(draws[1][4],406);equal(draws[2][4],160)
+  draws=sample(19,1,1)
+  equal(#draws,3,"no negative center when the caps fill the viewport")
+  equal(draws[2][4],draws[3][2]);equal(draws[3][4],29)
+  art.Background="Outer";draws=sample(156,1,.5)
+  equal(draws[1][2],12);equal(draws[2][2],12,"full-width source tracks retain overlays")
+  art.Background="Track";n.fields.Vertical=true;draws=sample(156,1,.5)
+  equal(draws[2][2],12);equal(draws[2][4],166);equal(draws[2][3],35.5)
 end)
 run("partial gauge templates preserve transparent draw layers",function()
   local I,index=artFixture()
@@ -1594,5 +1732,17 @@ run("older UI APIs keep game artwork without an InterfaceImage method",function(
     check(R.Animation(I,"Sheet",box));equal(S.draws[1][1],"tex:uifiles/test/atlas.tga")
   end,debug.traceback)
   rawset(api.assets,"InterfaceImage",method);assert(ok,why)
+end)
+run("compiled sprite crops follow current atlas dimensions and recovery",function()
+  local I=fixture({version=2,portable=1,images={Sheet={path="uifiles/test/skin.tga"}},
+    animations={Edge={frames={{image="Sheet",rect={x=16,y=4,w=16,h=12}}}}}})
+  local path="uifiles/test/skin.tga"
+  for _,size in ipairs({64,16,32,64})do
+    S.frame=S.frame+1;S.draws={};S.assetInfo={[path]={"frame"..S.frame,size,size}}
+    equal(R.Animation(I,"Edge",box),size>=32)
+    if size>=32 then
+      equal(S.draws[1][1],"frame"..S.frame);equal(S.draws[1][6],16/size);equal(S.draws[1][9],16/size)
+    else equal(#S.draws,0) end
+  end
 end)
 print(string.format("Lua renderer: %d cases, %d assertions passed",passed,assertions))

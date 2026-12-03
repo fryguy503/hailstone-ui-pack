@@ -4,6 +4,26 @@ The normal addon ships all twenty Lua layout sets. Startup uses its installed
 `lib/layouts/` modules and approved Default inheritance, without a local compiler
 or private `ui-data/` setup. No XML renderer is shipped or used.
 
+## Preview 10 local performance and appearance checks
+
+`tools/verify_render_matrix.py` derives its test list from `skins.json`. Every
+skin renders a populated HUD and an open inventory at 1920×1080 with 100% HUD
+scale and at 1280×720 with 125% scale. Default, Duxa, Nemesis and Vert also
+render changing party and target values and a 75% inventory. Each comparison
+validates the selected interface, captured RGB pixels and clipped, textured
+triangles. The offline benchmark measures Lua time and allocation per repaint
+against Modern, with extra trials for those four skins and sparse and closed HUDs.
+The local QA replay bundle supplies the client-matched fixture and the two
+reference profiles. Run its `Run-UI-Pack-Checks.ps1` to reproduce both matrices.
+
+`tools/audit_appearance.py --game-dir GAME --seed VERIFIED_CONVERSION --report report.json`
+checks the installed presentation graphs, original image hashes and decoded
+pixels per skin. It lists shared images and unavailable source images separately.
+Visual regression comparisons use Preview 9 with the documented artwork,
+caption and Nemesis party-panel corrections. Original XML and atlas checks
+provide independent evidence for those corrections. The offline fixture uses
+Arial at the host's UI font sizes and measures the interface without world rendering.
+
 ## Preview 9 renderer consolidation
 
 The standard package renders all twenty interfaces through the client Lua API.

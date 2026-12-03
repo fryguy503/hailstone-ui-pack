@@ -1325,7 +1325,7 @@ do
         equal(at.h,23);equal(at.x,gauge.rect.x);equal(at.y,gauge.rect.y)
       end
     end
-    local adapted=skin=="drakah-pers-adeptus-stock"or skin=="Nemesis-stock"
+    local adapted=skin=="drakah-pers-adeptus-stock"
     equal(prepared.statusGroupReflow,adapted,skin)
     local markers,quiet=0,0
     for _,list in pairs(collect(prepared))do for _,n in ipairs(list)do
@@ -1333,7 +1333,7 @@ do
       if n.statusGroupQuiet then equal(n.sourceGaugeCaption,"");quiet=quiet+1 end
       if n.statusNativeName=="ManaGauge2"then equal(M.Shown("GroupWindow",n),true)end
     end end
-    if adapted then equal(markers,skin=="Nemesis-stock"and 6 or 5);check(h>0 and w>0)
+    if adapted then equal(markers,5);check(h>0 and w>0)
     else
       equal(markers,0)
       if skin=="sars-stock"then
@@ -1341,6 +1341,32 @@ do
       else equal(w,source.rect.w);equal(h,source.rect.h)end
     end
     check(quiet>=5,skin.." retains quiet resource strips")
+    if skin=="Nemesis-stock"then
+      equal(w,180);equal(h,168);equal(#source.children,#prepared.children)
+      local percentCount,layerCount=0,0
+      for i,n in ipairs(prepared.children)do
+        local authored=source.children[i]
+        for _,key in ipairs({"x","y","w","h"})do equal(n.rect[key],authored.rect[key],n.name.." retains its authored position")end
+        if (n.art or {}).animation=="nemesis_Group01" then equal(n.rect.w,180);equal(n.rect.h,168) end
+        if n.name=="TargetPercentage" or n.name=="TK_gauge" then
+          if n.name=="TargetPercentage" then percentCount=percentCount+1 else layerCount=layerCount+1 end
+          for _,scale in ipairs({1,1.25})do
+            local at=real.Geometry(n,{x=0,y=0,w=w*scale,h=h*scale,s=scale})
+            for _,key in ipairs({"x","y","w","h"})do
+              equal(at[key],authored.rect[key]*scale,"Nemesis's fixed HP cells use the actual source rectangle on screen")
+            end
+          end
+        end
+      end
+      equal(percentCount,6);equal(layerCount,18)
+      local controls=collect(prepared)
+      for row=1,5 do
+        local n=controls["Gauge"..row][1]
+        equal(n.rect.x,37);equal(n.rect.y,36+(row-1)*24);equal(n.statusNativeName,"Gauge"..row)
+      end
+      local scaled=M.GroupLayout(source,inst,real,180,168,1.25)
+      equal(scaled.statusGroupReflow,false);equal(scaled.rect.h,168)
+    end
   end
   dofile=originalDofile
 end
@@ -1420,6 +1446,96 @@ do
     equal(S.latestHealth,.74,"a changed gauge paints fresh values on the current frame")
   end
   hs.UI.plugins=previousPlugins
+end
+-- Only the pack-owned XTarget registration may omit Modern's redundant
+-- body measurements. A nested window, later caller or error cannot inherit it.
+do
+  local oldDofile,oldWindow,oldInterfaces=dofile,ui.window,hs.UI.interfaces
+  local registered,fallback=0,0
+  local draw
+  local helper={window=function()
+    check(not M.BodyOnlySize("GroupWindow"))
+    check(M.BodyOnlySize("ExtendedTargetWnd"))
+    check(not M.BodyOnlySize("ExtendedTargetWnd"))
+  end}
+  hs.UI.interfaces={LoadBase=function(path)
+    if path=="lib/xtarget.lua" then return helper end
+    equal(path,"extendedtarget.lua");fallback=fallback+1
+  end}
+  dofile=function(path)equal(path,"lib/pack_status_presenters.lua");return M end
+  ui.window=function(name,callback)equal(name,"Extended Target");draw=callback;registered=registered+1 end
+  oldDofile("shared/extendedtarget.lua")
+  equal(registered,1)
+  draw()
+  check(not M.BodyOnlySize("ExtendedTargetWnd"))
+  helper.window=function()error("base window failed")end
+  check(not pcall(draw))
+  check(not M.BodyOnlySize("ExtendedTargetWnd"))
+  helper=nil
+  oldDofile("shared/extendedtarget.lua")
+  equal(fallback,1);equal(registered,1)
+  dofile,ui.window,hs.UI.interfaces=oldDofile,oldWindow,oldInterfaces
+end
+
+-- Changing any visible participant in a tile can move a buff across its clip,
+-- including a sibling with no buff slot. A warm layout samples its dependencies
+-- without walking the control graph. The sparse spell values stay live.
+do
+  reset()
+  local p,inst=plan(),instance()
+  local tile=node("TileLayoutBox","TheTile")
+  local gap=node("StaticText","LeadingSibling")
+  local buff=node("Button","Buff0")
+  p.children={tile};tile.children={gap,buff}
+  p._packColorsNormalized=true;buff._packColorsNormalized=true
+  local count=0
+  local rr=setmetatable({},{__index=R})
+  rr.RetainLayout=function()end
+  rr.VisitChildren=function(screen,_,_,_,visit)
+    count=count+1
+    if M.Shown(screen,tile) then
+      local shifted=M.Shown(screen,gap)
+      if M.Shown(screen,buff) and not shifted then visit(buff) end
+    end
+  end
+  S.buffs["BuffWindow:Buff0"]={81,30000,"Long named effect",true}
+  S.shown.LeadingSibling=false;S.windowHovered=false
+  rr.Draw=function(screen,source,owner,area,_,skip)
+    equal(M.CullClipped(screen,buff),S.windowHovered==false)
+    check(not M.CullClipped(screen,gap))
+    if not skip(screen,buff)then M.DrawControl(screen,buff,area,owner,rr)end
+    S.drawn=source;return true
+  end
+  M.Draw("BuffWindow",p,inst,box,rr)
+  equal(S.drawn,p);equal(count,1)
+  S.frame=2
+  M.Draw("BuffWindow",p,inst,box,rr)
+  equal(S.drawn,p);equal(count,1)
+  S.shown.LeadingSibling=true;S.frame=3
+  M.Draw("BuffWindow",p,inst,box,rr)
+  equal(count,2);equal(S.drawn.children[2].name,"Buff0")
+  S.buffs["BuffWindow:Buff0"]=nil;S.frame=4;S.windowHovered=true
+  M.Draw("BuffWindow",p,inst,box,rr)
+  equal(S.drawn,p);equal(count,2)
+  check(not M.CullClipped("BuffWindow",buff))
+end
+-- Overlapping artwork in one ETW row can all detect the same right click.
+-- Share the context action by row without swallowing the next press.
+do
+  reset()
+  local inst=instance()
+  local gauge=node("Gauge","ETW_Gauge0",0,0,44,12,42)
+  local label=node("Label","ETW_HPLabel0",0,0,44,12,151)
+  local second=node("Gauge","ETW_Gauge1",0,0,44,12,43)
+  S.right=true
+  M.DrawControl("ExtendedTargetWnd",gauge,box,inst,R)
+  M.DrawControl("ExtendedTargetWnd",label,box,inst,R)
+  M.DrawControl("ExtendedTargetWnd",second,box,inst,R)
+  local clicks=events("click")
+  equal(#clicks,2);equal(clicks[1][3],"ETW_Role0");equal(clicks[2][3],"ETW_Role1")
+  S.frame=S.frame+1
+  M.DrawControl("ExtendedTargetWnd",label,box,inst,R)
+  equal(#events("click"),3);equal(#events("consume"),3)
 end
 equal(S.fonts or 0,0,"font stack")
 print("source status presenters: "..total.." assertions passed")

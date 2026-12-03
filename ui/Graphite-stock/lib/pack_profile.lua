@@ -1,1 +1,1 @@
-return {schema=1, id="Graphite-stock", label="Graphite", source="Graphite-stock", index="lib/layouts/index.lua"}
+return {schema=1, id="Graphite-stock", label="Graphite", source="Graphite-stock", index="lib/layouts/index.lua", emptyHudCaptions={["GroupWindow"]=true,["ExtendedTargetWnd"]=true,["PlayerWindow"]=true,["TargetWindow"]=true,["BuffWindow"]=true,["ShortDurationBuffWindow"]=true,["CastSpellWnd"]=true,["HotButtonWnd"]=true}}

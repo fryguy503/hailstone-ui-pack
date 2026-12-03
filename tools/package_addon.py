@@ -24,6 +24,7 @@ RUNTIME = {"lib/pack_renderer.lua": "shared/renderer.lua",
            "lib/pack_source_presenters.lua": "shared/source_presenters.lua",
            "lib/pack_status_presenters.lua": "shared/status_presenters.lua",
            "lib/pack_model_presenters.lua": "shared/model_presenters.lua",
+           "extendedtarget.lua": "shared/extendedtarget.lua",
            "menus.lua": "shared/menus.lua",
            "zz_pack.lua": "shared/bootstrap.lua"}
 

@@ -43,6 +43,20 @@ class AssetResolutionTest(unittest.TestCase):
         path.write_bytes(content)
         return path
 
+    def test_stored_tga_alpha_with_opaque_footer_survives_png_conversion(self):
+        from io import BytesIO
+        from PIL import Image
+        from portable_assets import image_bytes
+        header = tga(2, 1)[:18]
+        pixels = bytes([33, 22, 11, 0, 66, 55, 44, 127])
+        extension = struct.pack("<H", 495) + bytes(493)
+        footer = struct.pack("<II", len(header) + len(pixels), 0) + b"TRUEVISION-XFILE.\0"
+        source = self.asset("panel.tga", header + pixels + extension + footer)
+        png, _, size = image_bytes(source)
+        self.assertEqual(size, (2, 1))
+        with Image.open(BytesIO(png)) as shipped:
+            self.assertEqual(shipped.tobytes(), bytes([11, 22, 33, 0, 44, 55, 66, 127]))
+
     def test_identical_content_is_one_candidate_group_and_reachability_is_static(self):
         self.asset("first/MISSING.TGA", tga(8, 4))
         self.asset("second/missing.tga", tga(8, 4))

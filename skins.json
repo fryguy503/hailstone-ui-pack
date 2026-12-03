@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "version": "0.2.0-preview.9",
+  "version": "0.2.0-preview.10",
   "skins": [
     {
       "id": "default",
@@ -15,12 +15,19 @@
     {
       "id": "aya-stock",
       "label": "AYA",
-      "source": "aya-stock"
+      "source": "aya-stock",
+      "emptyHudCaptions": [
+        "GroupWindow",
+        "TargetWindow"
+      ]
     },
     {
       "id": "delta-stock",
       "label": "Delta",
-      "source": "delta-stock"
+      "source": "delta-stock",
+      "emptyHudCaptions": [
+        "BuffWindow"
+      ]
     },
     {
       "id": "drakah-pers-adeptus-stock",
@@ -35,12 +42,28 @@
     {
       "id": "Graphite-stock",
       "label": "Graphite",
-      "source": "Graphite-stock"
+      "source": "Graphite-stock",
+      "emptyHudCaptions": [
+        "GroupWindow",
+        "ExtendedTargetWnd",
+        "PlayerWindow",
+        "TargetWindow",
+        "BuffWindow",
+        "ShortDurationBuffWindow",
+        "CastSpellWnd",
+        "HotButtonWnd"
+      ]
     },
     {
       "id": "ib-stock",
       "label": "IB",
-      "source": "ib-stock"
+      "source": "ib-stock",
+      "emptyHudCaptions": [
+        "ExtendedTargetWnd",
+        "TargetWindow",
+        "BuffWindow",
+        "ShortDurationBuffWindow"
+      ]
     },
     {
       "id": "lodidodi-stock",
@@ -50,7 +73,11 @@
     {
       "id": "Lords-stock",
       "label": "Lords",
-      "source": "Lords-stock"
+      "source": "Lords-stock",
+      "emptyHudCaptions": [
+        "BuffWindow",
+        "ShortDurationBuffWindow"
+      ]
     },
     {
       "id": "Nemesis-stock",
@@ -80,7 +107,11 @@
     {
       "id": "sars-stock",
       "label": "SARS",
-      "source": "sars-stock"
+      "source": "sars-stock",
+      "emptyHudCaptions": [
+        "GroupWindow",
+        "ExtendedTargetWnd"
+      ]
     },
     {
       "id": "Sparxx-stock",
@@ -95,12 +126,19 @@
     {
       "id": "vert-stock",
       "label": "Vert",
-      "source": "vert-stock"
+      "source": "vert-stock",
+      "emptyHudCaptions": [
+        "BuffWindow"
+      ]
     },
     {
       "id": "wow-stock",
       "label": "WoW",
-      "source": "wow-stock"
+      "source": "wow-stock",
+      "emptyHudCaptions": [
+        "BuffWindow",
+        "ShortDurationBuffWindow"
+      ]
     }
   ]
 }

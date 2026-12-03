@@ -4,7 +4,7 @@ local context=dofile("lib/pack_context.lua")
 local cached=rawget(_G,"hailstone_skin_model_presenters")
 if cached and cached.context==context then return cached end
 local API=hs.UI
-local M={context=context}
+local M={context=context,BorrowsDrawRects=true}
 rawset(_G,"hailstone_skin_model_presenters",M)
 local activeDraws={}
 local contracts={}
@@ -119,6 +119,10 @@ local function containerIdentity(screen)
   if not name or type(count)~="number" or count<1 then return nil end
   return {name=name,count=count,combine=combine,where=where,slot=slot}
 end
+local function containerCurrent(screen,known)
+  local name,count,combine,where,slot=call("inventory","BagInfo",screen)
+  return known.name==name and known.count==count and known.combine==combine and known.where==where and known.slot==slot
+end
 local function sameContainer(a,b)
   return a and b and a.name==b.name and a.count==b.count and a.combine==b.combine
     and a.where==b.where and a.slot==b.slot
@@ -126,7 +130,7 @@ end
 local function stillCurrent(screen,scope)
   if scope.retired then return false end
   if scope.shown==true and call("windows","Shown",screen)==false
-    or scope.container and not sameContainer(scope.container,containerIdentity(screen)) then
+    or scope.container and not containerCurrent(screen,scope.container) then
     scope.retired=true
   end
   return not scope.retired
@@ -338,9 +342,8 @@ local function prepare(screen,plan,instance)
   count=math.max(0,math.min(256,tonumber(count) or 0))
   local s=state(instance,screen)
   s.container=identity
-  local key=tostring(count)..":"..tostring(combine)
-  if s.source==plan and s.key==key then return s.plan end
-  s.source,s.key,s.count,s.combine=plan,key,count,combine
+  if s.source==plan and s.count==count and s.combine==combine then return s.plan end
+  s.source,s.count,s.combine=plan,count,combine
   s.plan=copy(plan)
   local template,tile,standard,done,combineTile
   walk(s.plan,function(node)
@@ -357,13 +360,14 @@ local function prepare(screen,plan,instance)
       local child=copy(template);child.name="Container_Slot:"..n;child.item=child.name
       child.rect.x,child.rect.y=0,0;child.children={};tile.children[#tile.children+1]=child
     end
-  else s.tile=nil end
+    s.tileNode,s.tileFitted=tile,false
+  else s.tile,s.tileNode=nil,nil end
   return s.plan
 end
 local function fitContainer(screen,plan,instance,R,width,height)
   if family(screen)~="ContainerWindow"or not R.MeasureChildren then return plan end
-  local s=state(instance,screen);local tile
-  walk(plan,function(node)if id(node)==s.tile then tile=node end end)
+  local s=state(instance,screen)
+  local tile=s.tileNode
   if not tile or #(tile.children or{})==0 then return plan end
   local box={x=0,y=0,w=math.max(1,width),h=math.max(1,height),s=1}
   local at=R.Geometry and R.Geometry(tile,box)or box
@@ -372,11 +376,17 @@ local function fitContainer(screen,plan,instance,R,width,height)
   -- tile to its contents first; the parent can then reserve its footer/gaps.
   local _,needed=R.MeasureChildren(screen,tile,instance,{x=0,y=0,w=math.max(1,at.w),h=math.max(1,at.h),s=1})
   if type(needed)=="number"and needed>0 then
-    tile.rect=copy(tile.rect or{});tile.rect.h=needed
-    tile.fields=copy(tile.fields or{});tile.fields.AutoStretch=false;tile.fields.AutoStretchVertical=false
-    tile.fields.BottomAnchorOffset=nil;tile.fields.BottomAnchorToTop=true
-    tile.anchors=copy(tile.anchors or{});tile.anchors.bottomToTop=true
-    tile.anchors.explicit=copy(tile.anchors.explicit or{});tile.anchors.explicit.bottom=false
+    -- The tile was deep-copied when the live bag layout was created. Preserve
+    -- the source anchors through its first measurement, then fit it in place.
+    if not s.tileFitted then
+      tile.rect=tile.rect or {}
+      tile.fields=tile.fields or {};tile.fields.AutoStretch=false;tile.fields.AutoStretchVertical=false
+      tile.fields.BottomAnchorOffset=nil;tile.fields.BottomAnchorToTop=true
+      tile.anchors=tile.anchors or {};tile.anchors.bottomToTop=true
+      tile.anchors.explicit=tile.anchors.explicit or {};tile.anchors.explicit.bottom=false
+      s.tileFitted=true
+    end
+    tile.rect.h=needed
   end
   return plan
 end
@@ -581,7 +591,7 @@ function M.DrawControl(screen,node,box,instance,R)
     -- Finish the parent graph and all footer clips before switching draw lists.
     -- Older hosts account Lua clip pushes only on the most recent draw list.
     scope.lootPanes=scope.lootPanes or{}
-    scope.lootPanes[#scope.lootPanes+1]={node=node,box=box}
+    scope.lootPanes[#scope.lootPanes+1]={node=node,box={x=box.x,y=box.y,w=box.w,h=box.h,s=box.s}}
     return true
   end
   local message=unavailable[family(screen)] and unavailable[family(screen)][id(node)]

@@ -46,9 +46,27 @@ def safe_image(root: Path, logical: str) -> Path | None:
     return path
 
 
+def open_source_image(path: Path):
+    """Read stored RGBA, including painted alpha in legacy 32-bit TGA sheets."""
+    from PIL import Image
+    if path.suffix.lower() == ".tga":
+        data = path.read_bytes()
+        if (len(data) >= 44 and data[2] in (2, 10) and data[16] == 32
+                and data.endswith(b"TRUEVISION-XFILE.\0")):
+            # Some UI editors wrote "no alpha" in the optional TGA 2 extension,
+            # even for art containing a painted transparency channel. Newer
+            # Pillow versions discard those stored alpha samples on load.
+            pixels = io.BytesIO(data)
+            pixels.seek(-26, io.SEEK_END)
+            pixels.write(bytes(4))  # Zero only the extension offset in this in-memory copy.
+            pixels.seek(0)
+            return Image.open(pixels, formats=("TGA",))
+    return Image.open(path)
+
+
 def image_bytes(path: Path):
     from PIL import Image
-    with Image.open(path) as source:
+    with open_source_image(path) as source:
         if source.width <= 0 or source.height <= 0 or source.width * source.height > 16 * 1024 * 1024:
             raise ValueError("source image dimensions exceed the resource limit")
         rgba = source.convert("RGBA")

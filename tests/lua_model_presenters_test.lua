@@ -545,7 +545,9 @@ do
   local source=plan({pane})
   T.Draw=function()
     parentClip=true
-    check(M.DrawControl("LootWnd",pane,at,instance,T));eq(depth,0)
+    local borrowed={x=at.x,y=at.y,w=at.w,h=at.h,s=at.s}
+    check(M.DrawControl("LootWnd",pane,borrowed,instance,T));eq(depth,0)
+    borrowed.x,borrowed.w=800,1 -- reused for a footer before deferred loot is drawn
     footers=footers+1 -- the original graph draws its Link/Loot/Done siblings
     parentClip=false
     return true

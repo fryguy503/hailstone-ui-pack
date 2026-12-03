@@ -18,6 +18,8 @@ local supported = {Screen=true, Page=true, TabBox=true, Label=true, StaticText=t
 -- borrow its draw rectangles. General draws and visitors still own theirs.
 local placementPool,activePlacements={},{}
 local activeFrame,paintFilter,borrowDrawRects
+local underlayPrefix,cullClipped
+local clipLeft,clipTop,clipRight,clipBottom
 local drawClipDepth=0
 local function borrowPlacements()
   local depth=#activePlacements+1
@@ -51,6 +53,7 @@ end
 local function presenterCall(screen,fn,...)
   local placementDepth=#activePlacements
   local clipDepth=drawClipDepth
+  local left,top,right,bottom=clipLeft,clipTop,clipRight,clipBottom
   local previousScreen,previousOwner=B.PushPresenter(screen)
   local outerFrame=activeFrame
   if not outerFrame then
@@ -59,6 +62,7 @@ local function presenterCall(screen,fn,...)
   end
   local ok,result=pcall(fn,...)
   activeFrame=outerFrame
+  clipLeft,clipTop,clipRight,clipBottom=left,top,right,bottom
   B.PopPresenter(previousScreen,previousOwner)
   -- Restore only clips and traversal storage acquired by this scope. A
   -- presenter can catch a nested draw failure and continue its own draw.
@@ -166,7 +170,7 @@ function R.New(profile)
     .. "\n" .. tostring(profile.revision or profile.generation or "")
   if instances[key] then return instances[key] end
   local instance = {profile=profile, messages={}, folded={}, plans={}, textures={}, spriteFrames={}, controls={}, preflight={},buckets={},baseBuckets={},
-    chromeMetrics=setmetatable({},{__mode="k"}),mergedTemplates={}}
+    chromeMetrics=setmetatable({},{__mode="k"}),mergedTemplates={},controlTint={}}
   instance.dataRoot=type(profile.index)=="string" and profile.index:match("^(lib/layouts)/") or "lib/compiled"
   local index, why = load(instance, profile.index or "lib/compiled/index.lua")
   if index and profile.source~=nil and (type(profile.source)~="string" or type(index.skin)~="string"
@@ -211,7 +215,7 @@ end
 
 function R.Resolve(screen, instance)
   if not instance then return nil end
-  local alias = (instance.profile.screenAliases or {})[screen]
+  local alias = (instance.profile.screenAliases or EMPTY)[screen]
     or (find(instance,"windows",screen) and screen) or B.Template(screen)
   if instance.plans[alias] ~= nil then return instance.plans[alias] or nil end
   local path = find(instance, "windows", alias)
@@ -336,8 +340,8 @@ local sharedImages={
   ["uifiles/qqcustom-stock/cs_buttons.bmp"]={path="uifiles/qqui-stock/CS_Buttons.bmp",w=256,h=256},
   ["uifiles/qqui-stock/buff_background.tga"]={path="uifiles/DuxaUI-stock/Buff_Background.tga",w=64,h=128},
 }
-local function image(instance, name, clock)
-  local entry = find(instance,"images",name)
+local function image(instance, name, clock, entry)
+  if entry==nil then entry=find(instance,"images",name) end
   if not entry or not (entry.path or entry.interface_path) then
     emit(instance,"image:"..tostring(name),"Missing compiled image reference: "..tostring(name)); return nil
   end
@@ -349,24 +353,45 @@ local function image(instance, name, clock)
   local texture,w,h
   if entry.interface_path then texture,w,h=B.Call("assets","InterfaceImage",entry.interface_path) end
   if not texture and entry.path then texture,w,h=B.Call("assets","Image",entry.path) end
-  local shared=not texture and entry.path and sharedImages[entry.path:lower()]
+  if not cached then
+    cached={shared=entry.path and sharedImages[entry.path:lower()]}
+    instance.textures[cacheKey]=cached
+  end
+  local shared=not texture and cached.shared
   if shared then
     local fallback,fw,fh=B.Call("assets","Image",shared.path)
     if fallback and fw==shared.w and fh==shared.h then
       texture,w,h=fallback,fw,fh
-      emit(instance,"shared-image:"..name,"Missing original artwork: "..entry.path
-        .."; using compatible shared artwork: "..shared.path)
+      if not cached.reportedFallback then
+        emit(instance,"shared-image:"..name,"Missing original artwork: "..entry.path
+          .."; using compatible shared artwork: "..shared.path)
+        cached.reportedFallback=true
+      end
     end
   end
-  if not cached then cached={};instance.textures[cacheKey]=cached end
   cached.frame,cached.texture,cached.w,cached.h=clock,texture,w,h
-  if not texture then emit(instance,"image:"..name,"Missing artwork: "..tostring(entry.path or entry.interface_path)); return nil end
+  if not texture and not cached.reportedMissing then
+    emit(instance,"image:"..name,"Missing artwork: "..tostring(entry.path or entry.interface_path))
+    cached.reportedMissing=true
+  end
   return texture,w,h
 end
 
 local function finite(value)
   local n=tonumber(value)
   return n and n==n and n~=math.huge and n~=-math.huge and n or nil
+end
+local function spriteUV(instance,name,part,tw,th)
+  local crop=part and part.rect
+  if crop then
+    local cx,cy=finite(crop.x),finite(crop.y)
+    local cw,ch=finite(crop.w),finite(crop.h)
+    if not cx or not cy or not cw or not ch or cx<0 or cy<0 or cw<=0 or ch<=0 or cx+cw>tw or cy+ch>th then
+      emit(instance,"crop:"..name,"Artwork crop is outside its actual texture: "..name);return false
+    end
+    return cx/tw,cy/th,(cx+cw)/tw,(cy+ch)/th
+  end
+  return 0,0,1,1
 end
 local function resolveAnimation(instance,name,at,clock)
   local animation=find(instance,"animations",name)
@@ -375,33 +400,48 @@ local function resolveAnimation(instance,name,at,clock)
     return false -- ItemIcon/ChildArt/GemInfo provide actual cells; never paint a whole item atlas.
   end
   local part=frame(animation,at)
-  local imageName=part and part.image or name
-  local texture,tw,th=image(instance,imageName,clock)
+  local texture,tw,th=image(instance,part and part.image or name,clock)
   if not texture or not tw or not th or tw<=0 or th<=0 then return false end
-  local u0,v0,u1,v1=0,0,1,1
-  local crop=part and part.rect
-  if crop then
-    local cx,cy=finite(crop.x),finite(crop.y)
-    local cw,ch=finite(crop.w),finite(crop.h)
-    if not cx or not cy or not cw or not ch or cx<0 or cy<0 or cw<=0 or ch<=0 or cx+cw>tw or cy+ch>th then
-      emit(instance,"crop:"..name,"Artwork crop is outside its actual texture: "..name);return false
-    end
-    u0,v0,u1,v1=cx/tw,cy/th,(cx+cw)/tw,(cy+ch)/th
-  end
+  local u0,v0,u1,v1=spriteUV(instance,name,part,tw,th)
+  if u0==false then return false end
   return texture,u0,v0,u1,v1
 end
 local function packagedSprite(instance,name)
   local sprite=instance.spriteFrames[name]
   if not sprite then
     sprite={name=name}
+    local animation=find(instance,"animations",name)
+    if animation and truth(animation.grid) then
+      sprite.grid=true
+      emit(instance,"grid:"..name,"Grid artwork requires a resolved host cell: "..name)
+    elseif animation and truth(animation.cycle) and #(animation.frames or EMPTY)>1 then
+      sprite.cycle=animation
+    else sprite.still=animation and (animation.frames or EMPTY)[1] end
     instance.spriteFrames[name]=sprite
   end
   return sprite
 end
 
 local function refreshSprite(instance,sprite,clock)
-  sprite.texture,sprite.u0,sprite.v0,sprite.u1,sprite.v1=resolveAnimation(instance,sprite.name,nil,clock)
   sprite.clock=clock
+  if sprite.grid then return end
+  local part=sprite.still or sprite.cycle and frame(sprite.cycle)
+  local name=part and part.image or sprite.name
+  if sprite.imageName~=name then
+    sprite.imageName=name
+    sprite.atlas=find(instance,"images",name) or false
+    if not sprite.atlas then emit(instance,"image:"..name,"Missing compiled image reference: "..name) end
+  end
+  if not sprite.atlas then sprite.texture=nil;return end
+  local texture,w,h=image(instance,name,clock,sprite.atlas)
+  if not texture or not w or not h or w<=0 or h<=0 then sprite.texture=nil;return end
+  -- Only the texture lease is frame-local. A crop remains valid while both
+  -- its selected animation frame and the current atlas dimensions match.
+  if sprite.part~=part or sprite.width~=w or sprite.height~=h then
+    sprite.u0,sprite.v0,sprite.u1,sprite.v1=spriteUV(instance,sprite.name,part,w,h)
+    sprite.part,sprite.width,sprite.height=part,w,h
+  end
+  sprite.texture=sprite.u0~=false and texture or nil
 end
 
 local function drawTint(tint)
@@ -589,51 +629,55 @@ local healthLow = {0.82, 0.22, 0.18, 1}
 local healthMid = {0.82, 0.57, 0.16, 1}
 local healthHigh = {0.24, 0.69, 0.35, 1}
 
-local function mixColor(a, b, amount)
-  local result = {}
-  for channel = 1, 4 do result[channel] = a[channel] * (1 - amount) + b[channel] * amount end
-  return result
+local function mixColor(r,g,b,a,amount,tr,tg,tb,ta)
+  local rest=1-amount
+  return r*rest+tr*amount,g*rest+tg*amount,b*rest+tb*amount,a*rest+ta*amount
 end
 
 -- A status box shades from light to dark vertically. The overlaid HP gauge
 -- still owns the exact fraction, so the box can encode severity without moving text.
 function R.PaintHealthBox(instance, box, fraction, statusTint)
   if box.w <= 0 or box.h <= 0 then return end
-  local background = color(instance.palette.background)
-  local tint = background
+  local r,g,b,a=components(instance.palette.background)
+  local tr,tg,tb,ta=r,g,b,a
   if statusTint then
-    tint = color(statusTint)
+    tr,tg,tb,ta=drawTint(statusTint)
   elseif fraction ~= nil then
     local health = clamp(number(fraction), 0, 1)
-    if health < 0.5 then
-      tint = mixColor(healthLow, healthMid, health * 2)
-    else
-      tint = mixColor(healthMid, healthHigh, (health - 0.5) * 2)
-    end
+    local low,high,amount=healthLow,healthMid,health*2
+    if health>=0.5 then low,high,amount=healthMid,healthHigh,(health-0.5)*2 end
+    tr,tg,tb,ta=mixColor(low[1],low[2],low[3],1,amount,high[1],high[2],high[3],1)
   end
-  local top = mixColor(background, tint, 0.65)
-  local bottom = mixColor(background, tint, 0.24)
+  local r0,g0,b0,a0=mixColor(r,g,b,a,0.65,tr,tg,tb,ta)
+  local r1,g1,b1,a1=mixColor(r,g,b,a,0.24,tr,tg,tb,ta)
   if ui.DrawRectGradient then
     ui.DrawRectGradient(box.x, box.y, box.x + box.w, box.y + box.h,
-      top[1], top[2], top[3], top[4], bottom[1], bottom[2], bottom[3], bottom[4])
+      r0,g0,b0,a0,r1,g1,b1,a1)
   else
-    filled(box, mixColor(top, bottom, 0.5))
+    ui.DrawRectFilled(box.x,box.y,box.x+box.w,box.y+box.h,mixColor(r0,g0,b0,a0,0.5,r1,g1,b1,a1))
   end
-  border(box, mixColor(color(instance.palette.border), tint, 0.32))
+  r,g,b,a=components(instance.palette.border)
+  r,g,b,a=mixColor(r,g,b,a,0.32,tr,tg,tb,ta)
+  ui.DrawRect(box.x,box.y,box.x+box.w,box.y+box.h,r,g,b,a,0,1)
 end
 
 local function paintChrome(instance,box,f,scale,tint,alpha,background,opaque,frameOnly,backgroundOnly,drawBorder,
-                           titleHeight,cacheInline)
+                           titleHeight,cacheInline,sourceBackground)
   local x,y,w,h=box.x,box.y,box.w,box.h
-  if not frameOnly and w>0 and h>0 then
+  local any,framed=false,false
+  -- Authored backdrops carry their own alpha. A palette underneath an actual
+  -- source image makes clear and translucent windows opaque.
+  if sourceBackground and not frameOnly and f then
+    any=drawAnimation(instance,f.Background,x,y,w,h,tint)
+  end
+  if not any and not frameOnly and w>0 and h>0 then
     local r,g,b,a
     if type(background)=="table" then r,g,b,a=components(background)
     else r,g,b,a=unpack(instance.palette.background) end
     ui.DrawRectFilled(x,y,x+w,y+h,r,g,b,(opaque and 0.97 or a)*alpha)
   end
-  local any,framed=false,false
   if f then
-    if not frameOnly then any=drawAnimation(instance,f.Background,x,y,w,h,tint) end
+    if not sourceBackground and not frameOnly then any=drawAnimation(instance,f.Background,x,y,w,h,tint) end
     if not backgroundOnly and drawBorder then
       framed=drawFrame(instance,f.Border,x,y,w,h,tint,scale,frameOnly,cacheInline)
       any=framed or any
@@ -654,9 +698,10 @@ function R.Chrome(instance, box, opts)
   local scale=opts.s or box.s or 1
   local alpha=opts.alpha or 1
   local tint=alpha==1 and WHITE or {1,1,1,alpha}
-  local f=template(instance,opts.template or selector(instance,"frame"))
+  local selected=opts.template or selector(instance,"frame")
+  local f=template(instance,selected)
   local any=paintChrome(instance,box,f,scale,tint,alpha,opts.color,opts.opaque,opts.frameOnly,opts.backgroundOnly,
-    opts.border~=false,opts.titleHeight,opts.cacheInline)
+    opts.border~=false,opts.titleHeight,opts.cacheInline or type(selected)=="string")
   if opts.glow and not opts.backgroundOnly then
     local glow=color(opts.glow);local width=(opts.glowWidth or 1.5)*scale
     ui.DrawRect(box.x-width/2,box.y-width/2,box.x+box.w+width/2,box.y+box.h+width/2,
@@ -679,6 +724,8 @@ end
 -- these in design pixels avoids measuring a previous window's font scale.
 local chromeFontHeights={10,12,13,14,16,20}
 local titleParts={"Left","Middle","Right","TopLeft","Top","TopRight"}
+local fixedCaption={GroupWindow=true,ExtendedTargetWnd=true,BuffWindow=true,ShortDurationBuffWindow=true,
+  CastSpellWnd=true,HotButtonWnd=true}
 local function chromeFont(plan,instance,override)
   local selected=number(override or (plan or {}).font,0)
   if not chromeFontHeights[selected] then selected=number((instance.style.fonts or {}).title,3) end
@@ -709,17 +756,24 @@ local function measureChrome(plan,instance,scale,override)
     titleLeft=size(t.Left or t.TopLeft);titleRight=size(t.Right or t.TopRight)
   end
   local titleArtHeight=titleHeight
+  local captions=instance.profile and instance.profile.emptyHudCaptions
+  local emptyCaption=captions and plan and plan.text=="" and captions[plan.item]
   local selectedFont,fontHeight=chromeFont(plan,instance,override)
   -- A short strip is ornament, not a request for seven-pixel text. Reserve a
   -- readable selected-font band; never enlarge or squash the strip itself.
-  if titleArtHeight>0 then titleHeight=math.max(titleArtHeight,(fontHeight+4)*scale) end
+  if titleArtHeight>0 and not emptyCaption then titleHeight=math.max(titleArtHeight,(fontHeight+4)*scale) end
   local result={left=left,right=right,top=math.max(top,titleHeight),bottom=bottom,
     titleHeight=titleHeight,titleArtHeight=titleArtHeight,titleFont=selectedFont,
-    titleLeft=titleLeft,titleRight=titleRight}
+    titleLeft=titleLeft,titleRight=titleRight,emptyCaption=emptyCaption}
   local close=windowFlag(plan,"Style_Closebox",false) and template(instance,f.CloseBox) or nil
   if close and titleHeight>0 then
     local w,h=size(close.Normal)
     if w>0 and h>0 then
+      if emptyCaption then
+        titleHeight=math.max(titleHeight,h)
+        result.titleHeight=titleHeight
+        result.top=math.max(top,titleHeight)
+      end
       result.close={width=w,height=h,right=math.max(0,(titleRight-w)/2),top=math.max(0,(titleHeight-h)/2)}
     end
   end
@@ -770,7 +824,7 @@ function R.WindowChrome(plan,title,outer,instance,opts)
   local alpha=opts.alpha or 1
   local tint=alpha==1 and WHITE or {1,1,1,alpha}
   paintChrome(instance,outer,f,s,tint,alpha,opts.color,opts.opaque,windowFlag(plan,"Style_Transparent",false),false,
-    windowFlag(plan,"Style_Border",true),nil,true)
+    windowFlag(plan,"Style_Border",true),nil,true,not opts.color and not opts.opaque)
   if metrics.titleHeight>0 then
     drawFrame(instance,f.Titlebar,outer.x,outer.y,outer.w,metrics.titleArtHeight,tint,s,nil,true)
     local close=metrics.close
@@ -782,7 +836,9 @@ function R.WindowChrome(plan,title,outer,instance,opts)
       drawAnimation(instance,state or c.Normal,outer.x+outer.w-close.right-close.width,
         outer.y+close.top,close.width,close.height,tint)
     end
-    if title and title~="" then
+    if plan and plan.text and plan.text~="" and
+      (fixedCaption[plan.item] or (plan.item=="TargetWindow" and title=="Target")) then title=plan.text end
+    if not metrics.emptyCaption and title and title~="" then
       ui.PushFont(metrics.titleFont)
       local ok,why=pcall(paintCaption,title,outer,metrics,plan,opts,instance.palette,alpha)
       ui.PopFont()
@@ -825,7 +881,7 @@ function R.Geometry(node,parent,measured)
   return {x=parent.x+x,y=parent.y+y,w=math.max(0,w),h=math.max(0,h),s=s}
 end
 
-local sourceGeometry,sourceHostRect=R.Geometry,B.UseHostRect
+local sourceGeometry,sourceHostRect,sourceId=R.Geometry,B.UseHostRect,B.Id
 
 local function font(instance, node)
   local value=number(node.font,3)
@@ -891,20 +947,21 @@ function R.PaintText(screen,node,box,instance,value)
   local caption,tint=B.Text(screen,node)
   local enabled=B.State(screen,node)
   text(instance,node,box,value~=nil and value or caption,enabled==false and instance.palette.disabled
-    or B.Color(screen,node) or tint or (node.colors or EMPTY).TextColor)
+    or B.Color(screen,node,nil,instance.controlTint) or tint or (node.colors or EMPTY).TextColor)
   local mx,my=ui.GetMousePos()
   if mx>=box.x and mx<box.x+box.w and my>=box.y and my<box.y+box.h then
     local tip=B.Tooltip(screen,node);if tip~="" then ui.SetTooltip(tip) end
   end
 end
 local function decalRect(node,box)
-  local f=node.fields or {};local offset,size=f.DecalOffset,f.DecalSize
+  local f=node.fields or EMPTY;local offset,size=f.DecalOffset,f.DecalSize
+  if not offset and not size then return box.x,box.y,math.max(0,box.w),math.max(0,box.h) end
   local s=box.s or 1
   local x=type(offset)=="table" and number(offset.X or offset.x or offset[1])*s or 0
   local y=type(offset)=="table" and number(offset.Y or offset.y or offset[2])*s or 0
   local w=type(size)=="table" and number(size.CX or size.cx or size[1])*s or box.w
   local h=type(size)=="table" and number(size.CY or size.cy or size[2])*s or box.h
-  return {x=box.x+x,y=box.y+y,w=math.max(0,w),h=math.max(0,h),s=s}
+  return box.x+x,box.y+y,math.max(0,w),math.max(0,h)
 end
 local function point(box) ui.SetCursorScreenPos(box.x,box.y) end
 local hitRect=rawget(ui,"HitRect")
@@ -922,8 +979,10 @@ local function tooltip(screen,node)
   end
 end
 local function state(instance,screen,node)
-  local key=screen.."\n"..B.Id(node);local record=instance.controls[key]
-  if not record then record={};instance.controls[key]=record end
+  local controls=instance.controls[screen]
+  if not controls then controls={};instance.controls[screen]=controls end
+  local key=B.Id(node);local record=controls[key]
+  if not record then record={};controls[key]=record end
   return record
 end
 local visibilityNode={name="/visibility"}
@@ -979,7 +1038,10 @@ local function buttonArt(instance,node,box,hover,pressed,checked,enabled,tint,sk
   end
   if not skipDecal then
     local decal=buttonStateArt(f,"Decal",down,hover,enabled)
-    if decal then R.Animation(instance,decal,decalRect(node,box),tint) end
+    if decal then
+      local x,y,w,h=decalRect(node,box)
+      drawAnimation(instance,decal,x,y,w,h,tint)
+    end
   end
 end
 
@@ -1010,6 +1072,17 @@ local function sliderArt(instance,node,box,fraction,hover,pressed,enabled)
   if not R.Animation(instance,art,handle) then filled(handle,instance.palette.border) end
 end
 local dynamicArt,paintDynamicArt,phases
+local function buttonCaptionColor(instance,screen,node,enabled,hover,pressed)
+  local colors,fields=node.colors or EMPTY,node.fields or EMPTY
+  if not enabled then
+    return truth(fields.UseCustomDisabledColor) and colors.DisabledColor or instance.palette.disabled
+  end
+  local live=B.Color(screen,node,hover and not pressed and "hover" or "",instance.controlTint)
+  if live then return live end
+  if pressed and truth(fields.UseCustomPressedColor) and colors.PressedColor then return colors.PressedColor end
+  if hover and truth(fields.UseCustomMouseoverColor) and colors.MouseoverColor then return colors.MouseoverColor end
+  return colors.TextColor or instance.palette.text
+end
 local function drawButton(instance,screen,node,box,captionOverride)
   local enabled,checked,_,_,action=B.State(screen,node)
   local clicked,hover,pressed=hit("##pack:"..B.Id(node),box,enabled or action)
@@ -1023,7 +1096,9 @@ local function drawButton(instance,screen,node,box,captionOverride)
   if top then cooldown(box,top,r or 0,g or 0,b or 0,a or 0.6) end
   local caption=captionOverride
   if caption==nil then caption=B.Text(screen,node) end
-  text(instance,node,box,caption,enabled and B.Color(screen,node) or instance.palette.disabled)
+  if caption~=nil and caption~="" then
+    text(instance,node,box,caption,buttonCaptionColor(instance,screen,node,enabled,hover,pressed))
+  end
   local rec=state(instance,screen,node)
   if ui.IsItemClicked(ui.Mouse.Left) then rec.dragged=false end
   if enabled and B.Drag(screen,node) then rec.dragged=true end
@@ -1046,16 +1121,25 @@ function R.DrawButton(screen,node,box,instance,caption)
   return drawButton(instance,screen,node,box,caption)
 end
 
-local function gaugeArt(instance,node,x,y,w,h,s,fraction,tint,alpha,f)
+local function gaugeArt(instance,node,x,y,w,h,s,fraction,tint,alpha,f,sections)
   if w <= 0 or h <= 0 then return end
   alpha=number(alpha,1)
   if f==nil then f=nodeTemplate(instance,node,"Gauge") end
+  local center,width=x,w
+  local left,right
+  if sections then
+    -- Keep the caps at authored size while the track stretches. At sizes
+    -- narrower than the two caps, fit them without overlap or a negative fill.
+    local capScale=math.min(s,w/(sections.left+sections.right))
+    left,right=sections.left*capScale,sections.right*capScale
+    center,width=x+left,math.max(0,w-left-right)
+  end
   local background = f and f.Background
   -- A fill-only gauge can overlay a different track. A lines-only template
   -- may be just a frame. Missing parts in either must remain transparent.
-  if not f or (background and background ~= "" and not drawAnimation(instance,background,x,y,w,h,WHITE,nil,nil,nil,alpha)) then
+  if width>0 and (not f or (background and background ~= "" and not drawAnimation(instance,background,center,y,width,h,WHITE,nil,nil,nil,alpha))) then
     local r,g,b,a=components(instance.palette.background)
-    ui.DrawRectFilled(x,y,x+w,y+h,r,g,b,a*alpha)
+    ui.DrawRectFilled(center,y,center+width,y+h,r,g,b,a*alpha)
   end
   fraction=clamp(number(fraction),0,1)
   if fraction > 0 then
@@ -1063,49 +1147,70 @@ local function gaugeArt(instance,node,x,y,w,h,s,fraction,tint,alpha,f)
     local fill=tint or instance.palette[gaugeRole(node.name)] or instance.palette.hp
     if type(fill)~="table" then fill=WHITE end
     local fillArt = f and (f.Fill or f.Gauge)
-    if not f or fillArt and fillArt~="" then
-      if not f or not drawAnimation(instance,fillArt,x,y,w,h,fill,nil,fraction,vertical,alpha) then
-        local x1=x+w*(vertical and 1 or fraction)
+    if width>0 and (not f or fillArt and fillArt~="") then
+      if not f or not drawAnimation(instance,fillArt,center,y,width,h,fill,nil,fraction,vertical,alpha) then
+        local x1=center+width*(vertical and 1 or fraction)
         local y0=y+(vertical and h*(1-fraction) or 0)
         local r,g,b,a=components(fill)
-        ui.DrawRectFilled(x,y0,x1,y+h,r,g,b,a*alpha)
+        ui.DrawRectFilled(center,y0,x1,y+h,r,g,b,a*alpha)
       end
     end
     if f and truth((node.fields or EMPTY).DrawLinesFill) then
       local ink=(node.colors or EMPTY).LinesFillTint
-      drawAnimation(instance,f.LinesFill,x,y,w,h,type(ink)=="table" and ink or tint,nil,fraction,vertical,alpha)
+      local inset=sections and sections.linesFill
+      drawAnimation(instance,f.LinesFill,inset and center or x,y,inset and width or w,h,
+        type(ink)=="table" and ink or tint,nil,fraction,vertical,alpha)
     end
   end
   if f then
-    if f.Lines then drawAnimation(instance,f.Lines,x,y,w,h,WHITE,nil,nil,nil,alpha) end
-    if f.Border then R.Frame(instance,f.Border,rect(x,y,w,h),alpha==1 and WHITE or {1,1,1,alpha},s) end
+    if f.Lines then
+      local inset=sections and sections.lines
+      drawAnimation(instance,f.Lines,inset and center or x,y,inset and width or w,h,WHITE,nil,nil,nil,alpha)
+    end
+    if f.Border then drawFrame(instance,f.Border,x,y,w,h,alpha==1 and WHITE or {1,1,1,alpha},s) end
     if f.EndCapLeft then
-      local lw=natural(instance,f.EndCapLeft)
-      drawAnimation(instance,f.EndCapLeft,x,y,math.min(w,lw*s),h,WHITE,nil,nil,nil,alpha)
+      local lw=left or math.min(w,natural(instance,f.EndCapLeft)*s)
+      drawAnimation(instance,f.EndCapLeft,x,y,lw,h,WHITE,nil,nil,nil,alpha)
     end
     if f.EndCapRight then
-      local rw=natural(instance,f.EndCapRight)
-      drawAnimation(instance,f.EndCapRight,x+math.max(0,w-rw*s),y,math.min(w,rw*s),h,WHITE,nil,nil,nil,alpha)
+      local rw=right or math.min(w,natural(instance,f.EndCapRight)*s)
+      drawAnimation(instance,f.EndCapRight,x+(w-rw),y,rw,h,WHITE,nil,nil,nil,alpha)
     end
   end
 end
 local gaugeLayouts=setmetatable({},{__mode="k"})
+local function gaugeSections(instance,node,art,sourceWidth)
+  if not art or not art.EndCapLeft or not art.EndCapRight or truth((node.fields or EMPTY).Vertical) then return end
+  local left,lh=natural(instance,art.EndCapLeft)
+  local right,rh=natural(instance,art.EndCapRight)
+  local center,height=natural(instance,art.Background)
+  local fill,fh=natural(instance,art.Fill or art.Gauge)
+  -- A full-width background with overlaid decorations is a different source
+  -- template. Reserve caps only when the four authored crops fit exactly.
+  if left<=0 or right<=0 or center<=0 or center~=fill or left+center+right~=sourceWidth
+      or height<=0 or lh~=height or rh~=height or fh~=height then return end
+  return {left=left,right=right,lines=art.Lines and natural(instance,art.Lines)==center,
+    linesFill=art.LinesFill and natural(instance,art.LinesFill)==center}
+end
 local function gaugeLayout(instance,node)
   local fields = node.fields or EMPTY
   local retained=node._packColorsNormalized and instance.index.portable==1
   local cached=retained and gaugeLayouts[node]
-  if cached and cached.instance==instance and cached.fields==fields and cached.art==node.art then
-    return cached.template,cached.height,cached.x,cached.y
+  local width=(node.rect or EMPTY).w
+  if cached and cached.instance==instance and cached.fields==fields and cached.art==node.art and cached.width==width then
+    return cached.template,cached.height,cached.x,cached.y,cached.sections
   end
   local art=nodeTemplate(instance,node,"Gauge")
   local sprites=art or EMPTY
   local _,height=natural(instance,sprites.Background)
   if height==0 then _,height=natural(instance,sprites.Fill or sprites.Gauge or sprites.Lines) end
   local x,y=number(fields.GaugeOffsetX),number(fields.GaugeOffsetY)
+  local sections=gaugeSections(instance,node,art,number(width)-x)
   if retained then
-    gaugeLayouts[node]={instance=instance,fields=fields,art=node.art,template=art,height=height,x=x,y=y}
+    gaugeLayouts[node]={instance=instance,fields=fields,art=node.art,template=art,height=height,x=x,y=y,
+      width=width,sections=sections}
   end
-  return art,height,x,y
+  return art,height,x,y,sections
 end
 local function gaugeTrack(box,height,x,y)
   local scale=box.s or 1
@@ -1132,25 +1237,32 @@ local function drawGauge(instance,screen,node,box,options,live)
   tint=options.tint or tint
   local alpha=1
   if screen=="BreathWindow" and tonumber(node.gaugeEqType or node.eqType)==8 then
-    local air={0.3,0.85,0.95};local danger=(instance.theme and instance.theme.color or {}).danger or instance.palette.hp
+    local danger=(instance.theme and instance.theme.color or EMPTY).danger or instance.palette.hp
     local remaining=clamp(number(fraction),0,1);local blend=clamp(remaining*2,0,1)
-    tint={};for channel=1,3 do tint[channel]=danger[channel]*(1-blend)+air[channel]*blend end;tint[4]=1
+    local paint=instance.breathPaint
+    if not paint then paint={};instance.breathPaint=paint end
+    if paint.blend~=blend or paint.r~=danger[1] or paint.g~=danger[2] or paint.b~=danger[3] then
+      paint.blend,paint.r,paint.g,paint.b=blend,danger[1],danger[2],danger[3]
+      paint.tint={danger[1]*(1-blend)+0.3*blend,danger[2]*(1-blend)+0.85*blend,danger[3]*(1-blend)+0.95*blend,1}
+    end
+    tint=paint.tint
     if remaining<0.25 then alpha=0.825+0.175*math.cos(ui.GetTime()*10) end
-    caption=string.format("%d%%",math.floor(remaining*100+0.5))
+    local percent=math.floor(remaining*100+0.5)
+    if paint.percent~=percent then paint.percent,paint.caption=percent,string.format("%d%%",percent) end
+    caption=paint.caption
   end
   local f=node.fields or EMPTY;local s=box.s or 1
   if not options.textOnly then
-    local art,height,offsetX,offsetY=gaugeLayout(instance,node)
+    local art,height,offsetX,offsetY,sections=gaugeLayout(instance,node)
     local x,y,w,h=gaugeTrack(box,height,offsetX,offsetY)
     if not tint then
-      local palette=instance.palette[gaugeRole(node.name)] or instance.palette.hp
       local tintColor=(node.colors or EMPTY).FillTint
-      tint=type(tintColor)=="table" and tintColor or palette
+      tint=type(tintColor)=="table" and tintColor or instance.palette[gaugeRole(node.name)] or instance.palette.hp
     end
-    gaugeArt(instance,node,x,y,w,h,s,fraction,tint,alpha,art or false)
+    gaugeArt(instance,node,x,y,w,h,s,fraction,tint,alpha,art or false,sections)
   end
   if caption~="" then
-    text(instance,node,box,caption,B.Color(screen,node,"text") or (node.colors or EMPTY).TextColor,
+    text(instance,node,box,caption,B.Color(screen,node,"text",instance.controlTint) or (node.colors or EMPTY).TextColor,
       screen=="BreathWindow",number(f.TextOffsetX)*s,number(f.TextOffsetY)*s)
   end
 end
@@ -1183,19 +1295,29 @@ phases=function(instance,screen,node,box,click)
 end
 local function drawSlot(instance,screen,node,box)
   local enabled=B.State(screen,node)
-  local _,hover=hit("##slot:"..B.Id(node),box,enabled)
+  local rec=state(instance,screen,node)
+  if not rec.slotHit then rec.slotHit="##slot:"..B.Id(node) end
+  local _,hover,active=hit(rec.slotHit,box,enabled)
   local f=nodeTemplate(instance,node,"Button")
-  local art=(node.art or {}).background
+  local art=(node.art or EMPTY).background
   if not art or art=="" then art=f and f.Normal end
   if not R.Animation(instance,art,box) then filled(box,instance.palette.background);border(box,instance.palette.border) end
   local item=B.Item(screen,node)
   local texture,u0,v0,u1,v1=B.Icon(item)
   if texture then ui.DrawImage(texture,box.x,box.y,box.x+box.w,box.y+box.h,u0,v0,u1,v1,1,1,1,1) end
-  if item and item.cooldown then filled(rect(box.x,box.y+box.h*item.cooldown,box.w,box.h*(1-item.cooldown)),{0,0,0,0.6}) end
+  if item and item.cooldown then cooldown(box,box.y+box.h*item.cooldown,0,0,0,0.6) end
   if item and item.stackable and item.count then
-    local countNode={font=node.font,fields={Style_RightJustify=true}};text(instance,countNode,rect(box.x,box.y+math.max(0,box.h-16*box.s),box.w,16*box.s),item.count)
+    rec.countNode=rec.countNode or {fields={Style_RightJustify=true}}
+    rec.countNode.font=node.font
+    local at=rec.countRect or {};rec.countRect=at
+    at.x,at.y,at.w,at.h=box.x,box.y+math.max(0,box.h-16*box.s),box.w,16*box.s
+    text(instance,rec.countNode,at,item.count)
   end
-  if enabled then phases(instance,screen,node,box,function(phase,outside) return B.ItemClick(screen,node,phase,outside) end) end
+  -- An existing hold still receives releases after the pointer leaves the
+  -- slot. An untouched slot has no gesture to advance.
+  if enabled and (hover or active or rec.left or rec.right) then
+    phases(instance,screen,node,box,function(phase,outside) return B.ItemClick(screen,node,phase,outside) end)
+  end
   if hover then
     if item and item.name then ui.SetTooltip(item.name) else tooltip(screen,node) end
   end
@@ -1236,13 +1358,19 @@ local hotCountLabel={font=1,fields={Style_RightJustify=true}}
 local function drawHot(instance,screen,node,box)
   local child=B.Id(node)
   local rec=state(instance,screen,node)
-  local targetScreen,targetId
-  if B.HotTarget then targetScreen,targetId=B.HotTarget(screen,node) end
-  targetScreen,targetId=targetScreen or screen,targetId or child
-  if not rec.hotInfo then rec.hotInfo={} end
+  if not rec.hotInfo or rec.hotNode~=node or rec.eqType~=node.eqType or rec.targetResolver~=B.HotTarget then
+    local targetScreen,targetId
+    if B.HotTarget then targetScreen,targetId=B.HotTarget(screen,node) end
+    rec.targetScreen,rec.targetId=targetScreen or screen,targetId or child
+    rec.hotNode,rec.eqType,rec.targetResolver=node,node.eqType,B.HotTarget
+    rec.hotInfo=rec.hotInfo or {}
+    rec.hotHit="##hot:"..child
+    rec.dragNode=rec.targetScreen==screen and rec.targetId==child and node or {name=rec.targetId}
+  end
+  local targetScreen,targetId=rec.targetScreen,rec.targetId
   local info=B.Call("hotbars","Info",targetScreen,targetId,rec.hotInfo) or EMPTY
   local enabled=info.enabled~=false
-  local clicked,hover,pressed=hit("##hot:"..child,box,enabled)
+  local clicked,hover,pressed=hit(rec.hotHit,box,enabled)
   buttonArt(instance,node,box,hover,pressed,info.checked,enabled)
   local tint=info.tint
   if type(info.tex)=="string" then R.Animation(instance,info.tex,box,tint or (info.iconAlpha and {1,1,1,info.iconAlpha} or WHITE))
@@ -1267,9 +1395,9 @@ local function drawHot(instance,screen,node,box)
   if key and key~="" then text(instance,hotCountLabel,box,key,instance.palette.disabled) end
   local tip=info.tooltip or info.label
   if ui.IsItemClicked(ui.Mouse.Left) then rec.dragged=false end
-  if enabled and B.Drag(targetScreen,targetScreen==screen and targetId==child and node or {name=targetId}) then rec.dragged=true end
+  if enabled and pressed and B.Drag(targetScreen,rec.dragNode) then rec.dragged=true end
   if clicked and enabled and not rec.dragged then B.Call("hotbars","Click",targetScreen,targetId,"left")
-  elseif enabled and B.Call("cursor","HoldingButton") and ui.IsMouseReleased(ui.Mouse.Left) and hover then
+  elseif enabled and hover and ui.IsMouseReleased(ui.Mouse.Left) and B.Call("cursor","HoldingButton") then
     B.Call("hotbars","Click",targetScreen,targetId,"left")
   end
   if enabled and ui.IsItemClicked(ui.Mouse.Right) and not ui.GetIO().alt then
@@ -1296,8 +1424,9 @@ local styleColors={
   {"HeaderActive","border"},{"Border","outline"},
 }
 local roundingVars={"FrameRounding","WindowRounding","ChildRounding","PopupRounding","TabRounding","GrabRounding","ScrollbarRounding"}
+local styleTokens={}
 function R.PushStyle(instance)
-  local token={colors=0,vars=0}
+  local colors,vars=0,0
   local p=instance.palette
   for _,entry in ipairs(styleColors) do
     local name,role=entry[1],entry[2]
@@ -1309,12 +1438,15 @@ function R.PushStyle(instance)
         ui.PushStyleColor(ui.Col[name],bg[1]*base+text[1]*ink,
           bg[2]*base+text[2]*ink,bg[3]*base+text[3]*ink,1)
       else ui.PushStyleColor(ui.Col[name],unpack(p[role])) end
-      token.colors=token.colors+1
+      colors=colors+1
     end
   end
   for _,name in ipairs(roundingVars) do
-    if ui.StyleVar and ui.StyleVar[name] then ui.PushStyleVar(ui.StyleVar[name],0);token.vars=token.vars+1 end
+    if ui.StyleVar and ui.StyleVar[name] then ui.PushStyleVar(ui.StyleVar[name],0);vars=vars+1 end
   end
+  local key=colors*(#roundingVars+1)+vars
+  local token=styleTokens[key]
+  if not token then token={colors=colors,vars=vars};styleTokens[key]=token end
   return token
 end
 function R.PopStyle(token)
@@ -1640,15 +1772,23 @@ local function relativePlacements(group,instance,screen,node,box)
   local scale=box.s or 1
   local current=group.current
   if not current or current.instance~=instance or current.w~=box.w or current.h~=box.h or current.s~=scale then
-    current={instance=instance,w=box.w,h=box.h,s=scale,positions={}}
-    group.current=current
-    if not group.flow then
-      local origin={x=0,y=0,w=box.w,h=box.h,s=scale}
-      for i,child in ipairs(group.source)do
-        local spot=sourceGeometry(child,origin)
-        spot.node=child;current.positions[i]=spot
+    -- A HUD can measure in design pixels and then paint in screen pixels.
+    -- Keep both sizes warm, with the same live flow and visibility checks.
+    local other=group.previous
+    group.previous=current
+    if other and other.instance==instance and other.w==box.w and other.h==box.h and other.s==scale then
+      current=other
+    else
+      current={instance=instance,w=box.w,h=box.h,s=scale,positions={}}
+      if not group.flow then
+        local origin={x=0,y=0,w=box.w,h=box.h,s=scale}
+        for i,child in ipairs(group.source)do
+          local spot=sourceGeometry(child,origin)
+          spot.node=child;current.positions[i]=spot
+        end
       end
     end
+    group.current=current
   end
   if not group.flow then return current end
 
@@ -1683,7 +1823,7 @@ end
 
 local function placements(instance,screen,node,box,measure,only,borrowed)
   local group=retainedGroup(node)
-  if not group then return resolvePlacements(instance,screen,node,box,measure,nil,only) end
+  if not group then return resolvePlacements(instance,screen,node,box,measure or borrowed,nil,only) end
   local layout=relativePlacements(group,instance,screen,node,box)
   local scratch=borrowPlacements()
   local scale=box.s or 1
@@ -1754,14 +1894,16 @@ function R.VisitChildren(screen,plan,instance,box,visit,opts)
   local function walk(parent,at,clip,depth)
     if depth>64 then return end
     local group=nodesOnly and retainedGroup(parent)
-    if group and group.leaves and not group.flow then
+    if group and group.leaves then
       if clip.w<=0 or clip.h<=0 then return end
       local current=relativePlacements(group,instance,screen,parent,at)
       local left,top=clip.x,clip.y
       local right,bottom=left+clip.w,top+clip.h
       for _,spot in ipairs(current.positions)do
         local n=spot.node
-        if (not only or only[n]) and B.Shown(screen,n) then
+        -- Relative flow positions already contain only shown children. Fixed
+        -- groups retain every sibling and still need the model's live answer.
+        if (not only or only[n]) and (group.flow or B.Shown(screen,n)) then
           count=count+1;if count>8192 then break end
           local x,y=at.x+spot.x,at.y+spot.y
           if spot.w>0 and spot.h>0 and x<right and x+spot.w>left and y<bottom and y+spot.h>top then visit(n) end
@@ -1781,7 +1923,13 @@ function R.VisitChildren(screen,plan,instance,box,visit,opts)
         local tab=n.type=="TabBox"
         local nested=n.children and #n.children>0
         local visible
-        if not nodesOnly or tab or nested then visible={x=x,y=y,w=right-x,h=bottom-y,s=r.s} end
+        if not nodesOnly then
+          visible={x=x,y=y,w=right-x,h=bottom-y,s=r.s}
+        elseif tab or nested then
+          visible=scratch.clip
+          if not visible then visible={};scratch.clip=visible end
+          visible.x,visible.y,visible.w,visible.h,visible.s=x,y,right-x,bottom-y,r.s
+        end
         if nodesOnly then visit(n) else visit(n,r,visible) end
         if tab then
           local pages=n.children or{}
@@ -1810,16 +1958,63 @@ function R.VisitChildren(screen,plan,instance,box,visit,opts)
   local ok,why=presenterCall(screen,walk,plan,box,opts.clip or box,0)
   if not ok then error(why,0) end
 end
+local function clipBounds(node,x,y,w,h,s)
+  local right,bottom=x+w,y+h
+  if node.type=="Gauge" then
+    -- The authored caption may lie outside its gauge's own track.
+    local fields=node.fields or EMPTY
+    local dx,dy=number(fields.TextOffsetX)*s,number(fields.TextOffsetY)*s
+    if dx<0 then x=x+dx else right=right+dx end
+    if dy<0 then y=y+dy else bottom=bottom+dy end
+  end
+  return x,y,right,bottom
+end
+
+local function clippedControl(screen,node,x,y,w,h,s)
+  if not cullClipped or x<clipRight and x+w>clipLeft and y<clipBottom and y+h>clipTop then return false end
+  local left,top,right,bottom=clipBounds(node,x,y,w,h,s)
+  return (left>=clipRight or right<=clipLeft or top>=clipBottom or bottom<=clipTop)
+    and cullClipped(screen,node)
+end
+
+local function underlay(screen,node)
+  if underlayPrefix==false then return false end
+  local id=B.Id(node)
+  if underlayPrefix and id:find(underlayPrefix,1,true)~=1 then return false end
+  return B.Call("windows","ChildUnder",screen,id)
+end
+
 local function fixedChildren(instance,screen,node,group,box)
   local scale=box.s or 1
   local current=relativePlacements(group,instance,screen,node,box)
   local scratch=borrowPlacements()
+  -- Only the scoped pack painters borrow this rectangle. Nested draws take
+  -- another scratch depth; ordinary adapters can keep their own rectangle.
+  local borrowed=borrowDrawRects and scratch.paintRect
+  if borrowDrawRects and not borrowed then borrowed={};scratch.paintRect=borrowed end
+  -- Absolute siblings cannot reflow when one is hidden. In a stock model
+  -- without underlays, resolve visibility just before submitting each piece,
+  -- including changes made by the preceding sibling's input.
+  if underlayPrefix==false then
+    for _,spot in ipairs(current.positions)do
+      local x,y=box.x+spot.x,box.y+spot.y
+      if spot.w>0 and spot.h>0 and not clippedControl(screen,spot.node,x,y,spot.w,spot.h,scale)
+          and (not paintFilter or not paintFilter(screen,spot.node)) then
+        local at=borrowed or {}
+        at.x,at.y,at.w,at.h,at.s=x,y,spot.w,spot.h,scale
+        drawNode(instance,screen,spot.node,at,true)
+      end
+    end
+    releasePlacements()
+    return
+  end
   local visible,under=scratch.flow,scratch.ordered
   for _,spot in ipairs(current.positions)do
-    if B.Shown(screen,spot.node) then visible[#visible+1]=spot end
+    if not clippedControl(screen,spot.node,box.x+spot.x,box.y+spot.y,spot.w,spot.h,scale)
+        and B.Shown(screen,spot.node) then visible[#visible+1]=spot end
   end
   for i,spot in ipairs(visible)do
-    if B.Call("windows","ChildUnder",screen,B.Id(spot.node)) then
+    if underlay(screen,spot.node) then
       under[#under+1]=spot
       visible[i]=false
     end
@@ -1827,10 +2022,6 @@ local function fixedChildren(instance,screen,node,group,box)
   if #under>0 then
     for _,spot in ipairs(visible)do if spot then under[#under+1]=spot end end
   else under=visible end
-  -- Only the scoped pack painters borrow this rectangle. Nested draws take
-  -- another scratch depth; ordinary adapters can keep their own rectangle.
-  local borrowed=borrowDrawRects and scratch.paintRect
-  if borrowDrawRects and not borrowed then borrowed={};scratch.paintRect=borrowed end
   for _,spot in ipairs(under)do
     if spot.w>0 and spot.h>0 and (not paintFilter or not paintFilter(screen,spot.node)) then
       local at=borrowed or {}
@@ -1841,16 +2032,47 @@ local function fixedChildren(instance,screen,node,group,box)
   releasePlacements()
 end
 
+local function orderedFlow(node,group)
+  if not borrowDrawRects or underlayPrefix==nil then return false end
+  if node.type~="TileLayoutBox" and (node.fields or EMPTY).Style_Dividers~=false then return false end
+  if underlayPrefix==false then return true end
+  if B.Id~=sourceId then return false end
+  if group.underlayPrefix~=underlayPrefix then
+    group.underlayPrefix,group.sourceOrder=underlayPrefix,true
+    for _,child in ipairs(group.source)do
+      if sourceId(child):find(underlayPrefix,1,true)==1 then group.sourceOrder=false;break end
+    end
+  end
+  return group.sourceOrder
+end
+
+local function drawOrderedFlow(instance,screen,node,group,box)
+  -- The layout pass samples every sibling for flow membership. Each draw
+  -- still runs the ordinary filter, clip and live visibility checks because
+  -- an earlier sibling can change the model while handling input.
+  local layout=relativePlacements(group,instance,screen,node,box)
+  local scratch=borrowPlacements()
+  local at=scratch.paintRect
+  if not at then at={};scratch.paintRect=at end
+  local s=box.s or 1
+  for _,spot in ipairs(layout.positions)do
+    at.x,at.y,at.w,at.h,at.s=box.x+spot.x,box.y+spot.y,spot.w,spot.h,s
+    drawNode(instance,screen,spot.node,at)
+  end
+  releasePlacements()
+end
+
 local function children(instance,screen,node,box)
   local group=retainedGroup(node)
-  if group and group.leaves and not group.flow then
-    return fixedChildren(instance,screen,node,group,box)
+  if group and group.leaves then
+    if not group.flow then return fixedChildren(instance,screen,node,group,box) end
+    if orderedFlow(node,group) then return drawOrderedFlow(instance,screen,node,group,box) end
   end
   local entries,flow,vertical,record,scratch=placements(instance,screen,node,box,false,nil,borrowDrawRects)
   if not scratch then return end
   local ordered
   for _,entry in ipairs(entries) do
-    if B.Call("windows","ChildUnder",screen,B.Id(entry.node)) then
+    if underlay(screen,entry.node) then
       ordered=scratch.ordered
       entry.under=true
       ordered[#ordered+1]=entry
@@ -1878,10 +2100,11 @@ end
 paintDynamicArt=function(instance,screen,node,box,part,value,u0,v0,u1,v1)
   if value==false then return true end -- the model explicitly draws nothing
   if value==nil then return false end
-  if part=="decal" then box=decalRect(node,box) end
-  if box.w<=0 or box.h<=0 then return true end
-  if type(value)=="string" then R.Animation(instance,value,box,B.Color(screen,node,part));return true end
-  ui.DrawImage(value,box.x,box.y,box.x+box.w,box.y+box.h,u0 or 0,v0 or 0,u1 or 1,v1 or 1,1,1,1,1)
+  local x,y,w,h=box.x,box.y,box.w,box.h
+  if part=="decal" then x,y,w,h=decalRect(node,box) end
+  if w<=0 or h<=0 then return true end
+  if type(value)=="string" then drawAnimation(instance,value,x,y,w,h,B.Color(screen,node,part,instance.controlTint));return true end
+  ui.DrawImage(value,x,y,x+w,y+h,u0 or 0,v0 or 0,u1 or 1,v1 or 1,1,1,1,1)
   return true
 end
 dynamicArt=function(instance,screen,node,box,part)
@@ -1950,7 +2173,7 @@ local function paintNode(instance,screen,node,box)
     end
     local caption,tint=B.Text(screen,node)
     if caption~="" then
-      text(instance,node,box,caption,not enabled and instance.palette.disabled or B.Color(screen,node) or tint or (node.colors or EMPTY).TextColor)
+      text(instance,node,box,caption,not enabled and instance.palette.disabled or B.Color(screen,node,nil,instance.controlTint) or tint or (node.colors or EMPTY).TextColor)
     end
   elseif kind=="Button" then drawButton(instance,screen,node,box)
   elseif kind=="Gauge" then drawGauge(instance,screen,node,box);controlEvents(instance,screen,node,box)
@@ -1965,7 +2188,7 @@ local function paintNode(instance,screen,node,box)
   elseif kind=="TabBox" then drawTabs(instance,screen,node,box)
   elseif kind=="StaticAnimation" or kind=="StaticTintedBlendAnimation" then
     if not dynamicArt(instance,screen,node,box,"decal") and not dynamicArt(instance,screen,node,box,"background") then
-      local a=node.art or {};R.Animation(instance,(a.animation and a.animation~="") and a.animation or a.background,box,B.Color(screen,node,"decal") or color((node.colors or {}).Tint))
+      local a=node.art or EMPTY;R.Animation(instance,(a.animation and a.animation~="") and a.animation or a.background,box,B.Color(screen,node,"decal",instance.controlTint) or (node.colors or EMPTY).Tint)
     end
     controlEvents(instance,screen,node,box)
   elseif kind=="StaticFrame" then
@@ -1979,19 +2202,18 @@ end
 
 drawNode=function(instance,screen,node,box,filtered)
   if not filtered and paintFilter and paintFilter(screen,node) then return end
+  if not filtered and clippedControl(screen,node,box.x,box.y,box.w,box.h,box.s or 1) then return end
   if box.w<=0 or box.h<=0 or not B.Shown(screen,node) then return end
-  local x0,y0,x1,y1=box.x,box.y,box.x+box.w,box.y+box.h
-  if node.type=="Gauge" then
-    -- A source gauge can deliberately place its caption outside its track.
-    -- Retain the enclosing client clip while allowing the authored text offset.
-    local fields=node.fields or EMPTY;local s=box.s or 1
-    local dx,dy=number(fields.TextOffsetX)*s,number(fields.TextOffsetY)*s
-    x0,y0=math.min(x0,x0+dx),math.min(y0,y0+dy)
-    x1,y1=math.max(x1,x1+dx),math.max(y1,y1+dy)
+  local x0,y0,x1,y1=clipBounds(node,box.x,box.y,box.w,box.h,box.s or 1)
+  local left,top,right,bottom=clipLeft,clipTop,clipRight,clipBottom
+  if cullClipped and node.children and #node.children>0 then
+    clipLeft,clipTop=math.max(left,x0),math.max(top,y0)
+    clipRight,clipBottom=math.min(right,x1),math.min(bottom,y1)
   end
   ui.PushClipRect(x0,y0,x1,y1,true);drawClipDepth=drawClipDepth+1
   paintNode(instance,screen,node,box)
   ui.PopClipRect();drawClipDepth=drawClipDepth-1
+  clipLeft,clipTop,clipRight,clipBottom=left,top,right,bottom
 end
 
 -- Specialized presenters retain the same geometry and artwork while owning a
@@ -2005,7 +2227,7 @@ function R.PaintControl(screen,node,box,instance,options)
   elseif kind=="Label" or kind=="StaticText" or kind=="StaticHeader" then
     local caption,tint=B.Text(screen,node)
     text(instance,node,box,options.caption~=nil and options.caption or caption,
-      options.tint or B.Color(screen,node) or tint or (node.colors or EMPTY).TextColor)
+      options.tint or B.Color(screen,node,nil,instance.controlTint) or tint or (node.colors or EMPTY).TextColor)
   elseif kind=="Button" or kind=="InvSlot" or kind=="HotButton" or kind=="SpellGem" then
     local enabled,checked=options.enabled,options.checked
     if enabled==nil or checked==nil then
@@ -2021,7 +2243,7 @@ function R.PaintControl(screen,node,box,instance,options)
       if dynamicArt(instance,screen,node,box,"decal") or dynamicArt(instance,screen,node,box,"background") then return true end
       local art=node.art or {}
       R.Animation(instance,(art.animation and art.animation~="") and art.animation or art.background,box,
-        options.tint or B.Color(screen,node,"decal") or color((node.colors or {}).Tint))
+        options.tint or B.Color(screen,node,"decal",instance.controlTint) or (node.colors or EMPTY).Tint)
     end
   elseif kind=="StaticFrame" then
     local art=node.art or {}
@@ -2057,51 +2279,57 @@ local function drawChildren(instance,screen,plan,box)
 end
 function R.DrawChildren(screen,plan,instance,box)
   local previous=borrowDrawRects
-  borrowDrawRects=false
+  local prefix,cull=underlayPrefix,cullClipped
+  borrowDrawRects,underlayPrefix,cullClipped=false,nil,nil
   local ok,why=presenterCall(screen,drawChildren,instance,screen,plan,box)
   borrowDrawRects=previous
+  underlayPrefix,cullClipped=prefix,cull
   if not ok then error(why,0) end
+end
+
+local function checkPlan(instance,node,depth)
+  if depth>64 then return false,"Control graph exceeds the supported depth" end
+  if not supported[node.type] then return false,"Control adapter required: "..tostring(node.type).."/"..B.Id(node) end
+  local fields=node.fields or EMPTY
+  if node.type=="TileLayoutBox" and truth(fields.SnapToChildren) then
+    return false,"Parent-size adapter required for SnapToChildren: "..B.Id(node)
+  end
+  if fields.Layout and fields.Layout~="" then
+    local strategy=find(instance,"templates",fields.Layout)
+    if not strategy then return false,"Missing authored layout strategy: "..tostring(fields.Layout) end
+    local config=strategy.fields or EMPTY
+    if truth(config.ResizeHorizontal) or truth(config.ResizeVertical) then
+      return false,"Parent-size adapter required for layout strategy: "..tostring(fields.Layout)
+    end
+  end
+  for _,need in ipairs(B.Requirements(node.type)) do
+    if not B.Function(need[1],need[2]) then return false,"Host API unavailable: "..need[1].."."..need[2] end
+  end
+  if node.type=="STMLbox" and instance and not instance.stml then
+    local ok,lib=pcall(dofile,"lib/stml.lua")
+    if not ok or type(lib)~="table" or not lib.DrawLines then return false,"Functional STML helper unavailable" end
+    instance.stml=lib
+  end
+  for _,child in ipairs(node.children or EMPTY) do local ok,why=checkPlan(instance,child,depth+1);if not ok then return false,why end end
+  return true
 end
 
 function R.CanDraw(plan,instance,screen)
   if type(plan)~="table" or type(plan.children)~="table" then return false,"No compiled control graph" end
-  local function check(node,depth)
-    if depth>64 then return false,"Control graph exceeds the supported depth" end
-    if not supported[node.type] then return false,"Control adapter required: "..tostring(node.type).."/"..B.Id(node) end
-    local fields=node.fields or {}
-    if node.type=="TileLayoutBox" and truth(fields.SnapToChildren) then
-      return false,"Parent-size adapter required for SnapToChildren: "..B.Id(node)
-    end
-    if fields.Layout and fields.Layout~="" then
-      local strategy=find(instance,"templates",fields.Layout)
-      if not strategy then return false,"Missing authored layout strategy: "..tostring(fields.Layout) end
-      local config=strategy.fields or {}
-      if truth(config.ResizeHorizontal) or truth(config.ResizeVertical) then
-        return false,"Parent-size adapter required for layout strategy: "..tostring(fields.Layout)
-      end
-    end
-    for _,need in ipairs(B.Requirements(node.type)) do
-      if not B.Function(need[1],need[2]) then return false,"Host API unavailable: "..need[1].."."..need[2] end
-    end
-    if node.type=="STMLbox" and instance and not instance.stml then
-      local ok,lib=pcall(dofile,"lib/stml.lua")
-      if not ok or type(lib)~="table" or not lib.DrawLines then return false,"Functional STML helper unavailable" end
-      instance.stml=lib
-    end
-    for _,child in ipairs(node.children or {}) do local ok,why=check(child,depth+1);if not ok then return false,why end end
-    return true
-  end
   local cached=instance and instance.preflight[plan]
   local ok,why
   if cached then ok,why=cached[1],cached[2]
-  else ok,why=check(plan,0);if instance then instance.preflight[plan]={ok,why} end end
+  else ok,why=checkPlan(instance,plan,0);if instance then instance.preflight[plan]={ok,why} end end
   if ok and screen and not B.Model(screen) then ok=false;why="No host model for "..screen end
   if ok then ok,why=B.Compatible(screen or plan.name or plan.item,plan,instance) end
-  if not ok and instance then emit(instance,"adapter:"..tostring(screen or plan.item),why.."; using the themed functional presentation") end
+  if not ok and instance then
+    local key="adapter:"..tostring(screen or plan.item)
+    if not instance.messages[key] then emit(instance,key,why.."; using the themed functional presentation") end
+  end
   return ok,why
 end
 
-function R.Draw(screen,plan,instance,target,adapter,skipPaint)
+function R.Draw(screen,plan,instance,target,adapter,skipPaint,viewport)
   local ok,why
   if adapter~=nil then
     if type(adapter)~="table" or type(adapter.CanDraw)~="function" then
@@ -2130,10 +2358,19 @@ function R.Draw(screen,plan,instance,target,adapter,skipPaint)
   -- Presenters can omit known empty controls after resolving layout, leaving
   -- flow membership, clipping, coverage and later controls' state intact.
   local outerPaintFilter,outerBorrowed=paintFilter,borrowDrawRects
+  local prefix,cull=underlayPrefix,cullClipped
+  local left,top,right,bottom=clipLeft,clipTop,clipRight,clipBottom
   paintFilter=skipPaint
   borrowDrawRects=adapter and adapter.BorrowsDrawRects==true and instance.index.portable==1
+  underlayPrefix=nil
+  if borrowDrawRects then underlayPrefix=B.UnderlayPrefix(screen) end
+  cullClipped=adapter and adapter.CullClipped
+  viewport=viewport or target
+  clipLeft,clipTop,clipRight,clipBottom=viewport.x,viewport.y,viewport.x+viewport.w,viewport.y+viewport.h
   local success,drawError=presenterCall(screen,children,instance,screen,plan,target)
   paintFilter,borrowDrawRects=outerPaintFilter,outerBorrowed
+  underlayPrefix,cullClipped=prefix,cull
+  clipLeft,clipTop,clipRight,clipBottom=left,top,right,bottom
   ui.PopClipRect();R.PopStyle(token)
   if owned then
     local x,y=ui.GetWindowPos();local w,h=ui.GetWindowSize();B.Call("windows","Placed",screen,x,y,w,h,true)
@@ -2179,8 +2416,15 @@ function R.StyleTheme(T,instance)
   if T._packStyled==instance then return T end
   T._packStyled=instance
   instance.theme=T
+  local panels,panelDepth={},0
   T.Panel=function(x0,y0,x1,y1,s,opts)
-    opts=opts or {};R.Chrome(instance,{x=x0,y=y0,w=x1-x0,h=y1-y0,s=s},opts)
+    panelDepth=panelDepth+1
+    local area=panels[panelDepth]
+    if not area then area={};panels[panelDepth]=area end
+    area.x,area.y,area.w,area.h,area.s=x0,y0,x1-x0,y1-y0,s
+    local ok,why=pcall(R.Chrome,instance,area,opts or EMPTY)
+    panelDepth=panelDepth-1
+    if not ok then error(why,0) end
   end
   T.Button=function(id,x0,y0,x1,y1,s,caption,opts)
     opts=opts or {};local box={x=x0,y=y0,w=x1-x0,h=y1-y0,s=s}
@@ -2206,42 +2450,45 @@ function R.StyleTheme(T,instance)
     if opts.left or opts.text then text(instance,{font=f,fields={Style_VCenter=true}},box,opts.left or opts.text,ink) end
     if opts.right then text(instance,{font=f,fields={Style_RightJustify=true,Style_VCenter=true}},box,opts.right,ink) end
   end
+  local slotFallbacks={"A_InvSlot","A_RecessedBox"}
+  local slotButton={type="Button",fields={}}
   T.Icon=function(x,y,size,s,texture,u0,v0,u1,v1,ring,opts)
-    opts=opts or {};local box={x=x,y=y,w=size,h=size,s=s}
+    opts=opts or EMPTY
     local alpha=number(opts.alpha,1);local well=number(opts.wellAlpha,1)
     -- Domain helpers still own inventory gestures, marks and rich tooltips.
     -- A scoped source node supplies the particular slot's artwork, rather than
     -- flattening every authored equipment cell to the theme's generic well.
     local source=instance.sourceSlotNode
-    local chosen=source and (source.art or {}).background or instance.style.slot
+    local chosen=source and (source.art or EMPTY).background or instance.style.slot
     local animation=type(chosen)=="table" and (chosen.animation or chosen.background) or chosen
     local sourceButton=source and nodeTemplate(instance,source,"Button")
     if not animation or animation=="" then animation=sourceButton and sourceButton.Normal end
     if not animation then
-      for _,candidate in ipairs({"A_InvSlot","A_RecessedBox"}) do
+      for _,candidate in ipairs(slotFallbacks) do
         if find(instance,"animations",candidate) or find(instance,"images",candidate) then animation=candidate;break end
       end
     end
-    local painted=R.Animation(instance,animation,box,{1,1,1,well})
+    local painted=drawAnimation(instance,animation,x,y,size,size,WHITE,nil,nil,nil,well)
     if not painted then
-      local button=nodeTemplate(instance,{type="Button",fields={}},"Button")
-      painted=button and R.Animation(instance,button.Normal,box,{1,1,1,well})
+      local button=nodeTemplate(instance,slotButton,"Button")
+      painted=button and drawAnimation(instance,button.Normal,x,y,size,size,WHITE,nil,nil,nil,well)
     end
-    if not painted then
+    if not painted and size>0 then
       local background=instance.palette.background
-      filled(box,{background[1],background[2],background[3],background[4]*well})
+      ui.DrawRectFilled(x,y,x+size,y+size,background[1],background[2],background[3],background[4]*well)
     end
     if source and not texture then
-      R.Animation(instance,sourceButton and sourceButton.NormalDecal,box,{1,1,1,well})
+      drawAnimation(instance,sourceButton and sourceButton.NormalDecal,x,y,size,size,WHITE,nil,nil,nil,well)
     end
     if texture then
       local p=1.5*s
-      if type(texture)=="string" then R.Animation(instance,texture,rect(x+p,y+p,math.max(0,size-2*p),math.max(0,size-2*p)),{1,1,1,alpha})
+      if type(texture)=="string" then drawAnimation(instance,texture,x+p,y+p,size-2*p,size-2*p,WHITE,nil,nil,nil,alpha)
       else ui.DrawImage(texture,x+p,y+p,x+size-p,y+size-p,u0 or 0,v0 or 0,u1 or 1,v1 or 1,1,1,1,alpha) end
     end
-    local ink=color(ring,instance.palette.border)
     if ring or not source or not painted then
-      ui.DrawRect(x,y,x+size,y+size,ink[1],ink[2],ink[3],ink[4]*alpha,0,(ring and 1.5 or 1)*s)
+      local r,g,b,a
+      if type(ring)=="table" then r,g,b,a=components(ring) else r,g,b,a=unpack(instance.palette.border) end
+      ui.DrawRect(x,y,x+size,y+size,r,g,b,a*alpha,0,(ring and 1.5 or 1)*s)
     end
     return texture~=nil
   end

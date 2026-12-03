@@ -238,6 +238,22 @@ P.Draw("Chat1",plan,context.instance,{x=12,y=30,w=100,h=224,s=1.5},R)
 eq(count("button"),2);eq(count("chatcombo"),1);eq(count("chatoption"),4)
 eq(count("tabfocus"),1);eq(count("endcombo"),1);eq(count("tab"),1)
 eq(count("chatstyle"),1);eq(count("endchatstyle"),1)
+do
+  local original=hs.UI.chat.Text
+  local versions={}
+  hs.UI.chat.Text=function(_,version)
+    versions[#versions+1]=version
+    return 10,{"replacement transcript"},true,1
+  end
+  windows[1].tabs[2].slot=7
+  local output={name="CWChatOutput",type="STMLbox"}
+  P.DrawControl("Chat1",output,box,context.instance,{})
+  P.DrawControl("Chat1",output,box,context.instance,{})
+  windows[1].tabs[2].slot=8
+  P.DrawControl("Chat1",output,box,context.instance,{})
+  eq(versions[1],-1);eq(versions[2],10);eq(versions[3],-1)
+  hs.UI.chat.Text=original
+end
 for _,call in ipairs(calls)do
   if call[1]=="chatcombo"then eq(call[3],"Combat")end
   if call[1]=="tab"then eq(call[2],1);eq(call[3],4)end
@@ -657,7 +673,24 @@ do
   local dynamic={type="Screen",rect=fixed.rect,children={{type="TileLayoutBox",name="Gear",children=inTabs.children}},_packColorsNormalized=true}
   P.Size("InventoryWindow",dynamic,context.instance,geometry)
   P.Size("InventoryWindow",dynamic,context.instance,geometry)
+  eq(audits,5)
+  -- A non-slot sibling contributes to the tile layout. Changing its
+  -- visibility invalidates coverage even though the controls did not move
+  -- in this fixture's stub renderer.
+  local padding={type="Label",name="Padding"}
+  local children={padding}
+  for _,child in ipairs(inTabs.children)do children[#children+1]=child end
+  local flow={type="Screen",rect=fixed.rect,children={{type="TileLayoutBox",name="Gear",children=children}},_packColorsNormalized=true}
+  local pad=true
+  hs.UI.windows.ChildShown=function(_,name)if name=="Padding"then return pad end end
+  P.Size("InventoryWindow",flow,context.instance,geometry)
+  P.Size("InventoryWindow",flow,context.instance,geometry)
   eq(audits,6)
+  pad=false;P.Size("InventoryWindow",flow,context.instance,geometry);eq(audits,7)
+  local movable={type="Screen",rect=fixed.rect,children={{type="HorizontalLayoutBox",name="Gear",children=children}},_packColorsNormalized=true}
+  P.Size("InventoryWindow",movable,context.instance,geometry)
+  P.Size("InventoryWindow",movable,context.instance,geometry)
+  eq(audits,9)
   hs.UI.windows.ChildShown=previousShown
 end
 -- Use all twenty actual portable plans, with populated model contracts rather
@@ -926,6 +959,18 @@ do
       eq(caption,"Tester");eq(card.h,panelHeight*scale);eq(clipDepth,0)
       eq(drawn==true,skin=="drakah-pers-adeptus-stock")
       eq(rows~=nil,skin=="Nemesis-stock");eq(sourceHP.rect.y,originalY)
+      if rows then
+        local original=rows
+        P.Draw("PlayerWindow",source,instance,{x=50,y=30,w=sizeW*scale,h=sizeH*scale,s=scale},probe)
+        eq(rows,original)
+        P.Draw("PlayerWindow",source,instance,{x=10,y=30,w=(sizeW+16)*scale,h=sizeH*scale,s=scale},probe)
+        eq(rows~=original,true);eq(rows[1].rect.w,original[1].rect.w+16)
+        hs.UI.windows.ChildShown=function(_,key) return key~="PlayerMana" end
+        probe.DrawChildren=function(_,container)rows=container.children end
+        P.Draw("PlayerWindow",source,instance,{x=10,y=30,w=sizeW*scale,h=sizeH*scale,s=scale},probe)
+        eq(#rows,2);eq(rows[2].name,"PetHP");eq(rows[2].rect.y,29)
+        hs.UI.windows.ChildShown=function(_,key)if key=="PetHP" then return false end end
+      end
     end
   end
   hs.UI.character.Gauge,hs.UI.windows.ChildShown=oldGauge,oldShown

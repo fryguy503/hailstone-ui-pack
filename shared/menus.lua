@@ -19,31 +19,44 @@ local function panel(x0,y0,x1,y1,r,g,b,a,radius)
 end
 
 local function decorate(callback)
+  local scopes,depth={},0
   local failed=false
-  return function(...)
-    local original=ui.DrawRectFilled
-    local painting=false
-    ui.DrawRectFilled=function(x0,y0,x1,y1,r,g,b,a,radius,...)
-      if not failed and not painting and panel(x0,y0,x1,y1,r,g,b,a,radius) then
-        painting=true
+  local function newScope()
+    local s={rect={},paint={color={0,0,0,1}}}
+    function s.fill(x0,y0,x1,y1,r,g,b,a,radius,...)
+      if not failed and not s.painting and panel(x0,y0,x1,y1,r,g,b,a,radius) then
+        s.painting=true
+        local box,paint=s.rect,s.paint
+        box.x,box.y,box.w,box.h,box.s=x0,y0,x1-x0,y1-y0,ui.GetIO().uiScale or 1
+        paint.color[1],paint.color[2],paint.color[3],paint.alpha=r,g,b,a
         ui.PushClipRect(x0,y0,x1,y1,true)
-        local ok,why=pcall(function()
-          return context.renderer.Chrome(context.instance,
-            {x=x0,y=y0,w=x1-x0,h=y1-y0,s=ui.GetIO().uiScale or 1},
-            {color={r,g,b,1},alpha=a})
-        end)
+        local ok,why=pcall(context.renderer.Chrome,context.instance,box,paint)
         ui.PopClipRect()
-        painting=false
+        s.painting=false
         if ok then return end
         failed=true
         if type(ui.Log)=="function" then pcall(ui.Log,"UI menu artwork fallback: "..tostring(why)) end
       end
-      return original(x0,y0,x1,y1,r,g,b,a,radius,...)
+      return s.original(x0,y0,x1,y1,r,g,b,a,radius,...)
     end
-    local result=table.pack(pcall(callback,...))
-    ui.DrawRectFilled=original
-    if not result[1] then error(result[2],0) end
-    return table.unpack(result,2,result.n)
+    return s
+  end
+  local function finish(s,ok,...)
+    ui.DrawRectFilled=s.original
+    s.original=nil
+    depth=depth-1
+    if not ok then error((...),0) end
+    return ...
+  end
+  return function(...)
+    local original=ui.DrawRectFilled
+    if failed or type(original)~="function" then return callback(...) end
+    depth=depth+1
+    local s=scopes[depth]
+    if not s then s=newScope();scopes[depth]=s end
+    s.original,s.painting=original,false
+    ui.DrawRectFilled=s.fill
+    return finish(s,pcall(callback,...))
   end
 end
 

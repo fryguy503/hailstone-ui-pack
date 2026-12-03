@@ -2,6 +2,7 @@
 -- All actions use the public host contract; no invented commands or window owners.
 local API = hs.UI
 local B = {}
+local EMPTY = {}
 local presenterKeys={"hailstone_skin_status_presenters","hailstone_skin_presenters","hailstone_skin_model_presenters"}
 local activeScreen,activePresenter
 local function presenter(screen)
@@ -41,6 +42,17 @@ function B.UseHostRect(screen,node)
   -- Item-display model rectangles describe the built-in arrangement, not the selected source layout.
   return false
 end
+
+-- These audited stock HUD models paint their children in source order except
+-- for the attack pulse and target con box. Their visibility, tint and artwork
+-- still come from the live model. Other models use the general ChildUnder API.
+local hudUnderlays={
+  PlayerWindow="A_AttackIndicatorAnim",TargetWindow="A_TargetBoxStaticAnim",
+  GroupWindow=false,ExtendedTargetWnd=false,BuffWindow=false,ShortDurationBuffWindow=false,
+  CastSpellWnd=false,InventoryWindow=false,
+}
+for bar=1,10 do hudUnderlays[bar==1 and "HotButtonWnd" or "HotButtonWnd"..bar]=false end
+function B.UnderlayPrefix(screen) return hudUnderlays[screen] end
 function B.HotTarget(screen,node)
   local source=type(node.eqType)=="string" and node.eqType or ""
   local bar,button=source:match("^hotbutton/Bar (%d+)/(%d+)$")
@@ -78,7 +90,7 @@ function B.Model(screen) return B.Call("windows", "ChildState", screen, "") ~= n
 
 function B.State(screen, node)
   local enabled, checked, value, count, action = B.Call("windows", "ChildState", screen, B.Id(node))
-  local fields = node.fields or {}
+  local fields = node.fields or EMPTY
   if enabled == nil then enabled = fields.Enabled ~= false end
   if checked == nil then checked = fields.Checked == true end
   local owner=presenter(screen)
@@ -93,7 +105,7 @@ function B.Shown(screen, node)
     if result~=nil then return result end
   end
   local shown = B.Call("windows", "ChildShown", screen, B.Id(node))
-  if shown == nil then return (node.fields or {}).Visible ~= false end
+  if shown == nil then return (node.fields or EMPTY).Visible ~= false end
   return shown ~= false
 end
 
@@ -110,9 +122,12 @@ function B.Text(screen, node)
   return node.text or ""
 end
 
-function B.Color(screen, node, part)
+function B.Color(screen, node, part, into)
   local r, g, b, a = B.Call("windows", "ChildColor", screen, B.Id(node), part or "")
-  return r and {r, g, b, a or 1} or nil
+  if r==nil then return nil end
+  if not into then return {r,g,b,a or 1} end
+  into[1],into[2],into[3],into[4]=r,g,b,a or 1
+  return into
 end
 
 function B.Gauge(screen, node)
@@ -190,7 +205,7 @@ end
 function B.Tooltip(screen, node)
   local tip = B.Call("windows", "ChildTooltip", screen, B.Id(node))
   if tip and tip ~= "" then return tip end
-  return (node.fields or {}).Tooltip or ""
+  return (node.fields or EMPTY).Tooltip or ""
 end
 
 function B.Drag(screen, node, row)
@@ -241,24 +256,43 @@ local audits={
 local containers={Screen=true,Page=true,LayoutBox=true,HorizontalLayoutBox=true,VerticalLayoutBox=true,
   TileLayoutBox=true,TemplateContainer=true}
 local statics={StaticAnimation=true,StaticTintedBlendAnimation=true,StaticFrame=true,StaticText=true,StaticHeader=true}
+local keyboardActions={"DefaultControl","DefaultButton","CancelButton"}
+local valueAudits=setmetatable({},{__mode="k"})
 
 function B.Compatible(screen, plan, instance)
   local value=presenter(screen)
   if value and value.CanDraw then return value.CanDraw(screen,plan,instance) end
   local audit=audits[screen]
-  if not audit then return false,"Behavior adapter not audited for "..tostring(screen) end
+  if not audit then
+    if instance and type(plan)=="table" and plan.item==screen then
+      local reason=valueAudits[plan]
+      if not reason or reason.screen~=screen then
+        reason={screen=screen,why="Behavior adapter not audited for "..tostring(screen)}
+        valueAudits[plan]=reason
+      end
+      return false,reason.why
+    end
+    return false,"Behavior adapter not audited for "..tostring(screen)
+  end
   if not B.Function("character","Gauge") or not B.Function("character","Label") then
     return false,"Audited read-only value service unavailable"
   end
   if type(plan)~="table" or plan.type~="Screen" then return false,"Audited model requires a screen plan" end
+  -- These shipped read-only gauges have no model-dependent controls to audit.
+  -- Keep checking the live services and model on every draw, but inspect the
+  -- immutable layout tree only when the interface is loaded or changed.
+  local stable=not audit.controls and plan._packColorsNormalized and instance and instance.index.portable==1
+    and instance.plans[screen]==plan
+  local cached=stable and valueAudits[plan]
+  if cached and cached.audit==audit and cached.instance==instance then return cached.ok,cached.why end
   local gauges,values,seen=0,0,{}
   local function check(node,depth)
     if depth>64 then return false,"Audited control graph exceeds depth limit" end
-    for _,name in ipairs({"DefaultControl","DefaultButton","CancelButton"}) do
-      local value=(node.fields or {})[name]
+    for _,name in ipairs(keyboardActions) do
+      local value=(node.fields or EMPTY)[name]
       if value and value~="" then return false,"Unaudited keyboard action: "..B.Id(node) end
     end
-    local rule=(audit.controls or {})[B.Id(node)]
+    local rule=(audit.controls or EMPTY)[B.Id(node)]
     if rule then
       if not rule.types[node.type] then return false,"Unaudited control type for "..B.Id(node) end
       seen[B.Id(node)]=true
@@ -299,14 +333,14 @@ function B.Compatible(screen, plan, instance)
         end
       end
     end
-    for _,child in ipairs(node.children or {})do local ok,why=check(child,depth+1);if not ok then return false,why end end
+    for _,child in ipairs(node.children or EMPTY)do local ok,why=check(child,depth+1);if not ok then return false,why end end
     return true
   end
   local ok,why=check(plan,0)
   if ok and audit.requiredGauge and gauges==0 then return false,"Audited model requires its live gauge" end
   if ok and audit.requiredValue and values==0 then return false,"Audited model requires a live value" end
   if ok then
-    for _,id in ipairs(audit.required or {})do if not seen[id] then return false,"Audited control missing: "..id end end
+    for _,id in ipairs(audit.required or EMPTY)do if not seen[id] then return false,"Audited control missing: "..id end end
     if audit.confirmation then
       local yes=B.Call("windows","ChildShown",screen,"Yes_Button")
       local no=B.Call("windows","ChildShown",screen,"No_Button")
@@ -316,6 +350,7 @@ function B.Compatible(screen, plan, instance)
       end
     end
   end
+  if stable then valueAudits[plan]={audit=audit,instance=instance,ok=ok,why=why} end
   return ok,why
 end
 
@@ -323,7 +358,7 @@ function B.Events(screen,node)
   local value=presenter(screen)
   if value and value.Events then return value.Events(screen,node) end
   local audit=audits[screen]
-  local rule=audit and (audit.controls or {})[B.Id(node)]
+  local rule=audit and (audit.controls or EMPTY)[B.Id(node)]
   return rule and rule.click
 end
 
@@ -331,7 +366,7 @@ function B.Input(screen,node)
   local value=presenter(screen)
   if value and value.Input then return value.Input(screen,node) end
   local audit=audits[screen]
-  return audit and (audit.controls or {})[B.Id(node)]
+  return audit and (audit.controls or EMPTY)[B.Id(node)]
 end
 
 local required = {
@@ -345,5 +380,5 @@ local required = {
   STMLbox = {{"windows", "StmlLink"}},
 }
 
-function B.Requirements(kind) return required[kind] or {} end
+function B.Requirements(kind) return required[kind] or EMPTY end
 return B

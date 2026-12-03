@@ -10,7 +10,7 @@ local M = {context=context,BorrowsDrawRects=true}
 local families={TargetWindow=true,GroupWindow=true,BuffWindow=true,ShortDurationBuffWindow=true,
   CastSpellWnd=true,ExtendedTargetWnd=true}
 local buffSlots={TargetWindow=85,BuffWindow=42,ShortDurationBuffWindow=30}
-local buffIds,buffKeys={},{}
+local buffIds,buffKeys={},{},{}
 for slot=0,buffSlots.TargetWindow-1 do
   buffIds[slot],buffKeys[slot]="Buff"..slot,"buff:"..slot
 end
@@ -34,10 +34,28 @@ local gemIds,gemKeys={},{}
 for gem=0,11 do gemIds[gem],gemKeys[gem]="CSPW_Spell"..gem,"gem:"..gem end
 local gemOrientationChildren={CSPW_HorizontalOrientationBook=true,CSPW_HorizontalOrientationTemplate=true,
   CSPW_VerticalOrientationTemplate=true}
+-- Supports checks the facade registry and the installed binding. Keep that
+-- result only while both functions are identical. Missing methods still
+-- recover after a provider is installed, and replacements are revalidated.
+local serviceCache={}
 local function fn(module,name)
   local t=API[module]
-  if API.Supports and not API.Supports(module,name) then return nil end
-  return t and type(t[name])=="function" and t[name] or nil
+  if not t then return nil end
+  local supports=API.Supports
+  local method=rawget(t,name)
+  if not method then
+    if supports and not supports(module,name) then return nil end
+    return type(t[name])=="function" and t[name] or nil
+  end
+  if type(method)~="function" then return nil end
+  if not supports then return method end
+  local entries=serviceCache[module]
+  local cached=entries and entries[name]
+  if cached and cached.method==method and cached.supports==supports and cached.module==t then return method end
+  if not supports(module,name) then return nil end
+  if not entries then entries={};serviceCache[module]=entries end
+  entries[name]={method=method,supports=supports,module=t}
+  return method
 end
 local function call(module,name,...)
   local methods=API[module]
@@ -129,8 +147,13 @@ local function consume(instance)
   if t and t.TakeRightClick then t.TakeRightClick()end
 end
 local drawReads
-local readPool={}
+-- Each screen revisits its own small set of child IDs. Alternating the same
+-- Lua hash table between unrelated screens forces it to rebuild its string
+-- keys as old entries are removed and new (differently hashed) ones arrive.
+local readPools={}
+for screen in pairs(families)do readPools[screen]={}end
 local unconstrained={}
+local coverageProbe
 local function wipe(map)
   for key in pairs(map)do map[key]=nil end
 end
@@ -163,6 +186,16 @@ local function readResult(reads)
   return result
 end
 local function childShown(screen,child)
+  local probe=coverageProbe
+  if probe and probe.screen==screen then
+    local value=probe.values[child]
+    if value==nil then
+      value=call("windows","ChildShown",screen,child)
+      probe.values[child]=value==nil and unconstrained or value
+      probe.names[#probe.names+1]=child
+    elseif value==unconstrained then return nil end
+    return value
+  end
   local reads=drawReads
   if not reads or reads.screen~=screen then return call("windows","ChildShown",screen,child)end
   local value=reads.shown[child]
@@ -197,7 +230,7 @@ end
 local function occupiedBuffs(screen)
   local f=API.buffs and API.buffs.Occupied
   if type(f)~="function"then return nil end
-  local low,high=f(screen)
+  local low,high=f(screen,buffSlots[screen])
   if math.type(low)=="integer" and math.type(high)=="integer" then return low,high end
 end
 local function occupiedSlot(low,high,slot)
@@ -221,7 +254,11 @@ local function buffInfo(screen,child,overlays,slot)
       reads.buffs[child]=false
       return nil
     end
-    local spell,ms,name,good,fade,counter,cr,cg,cb,limit,lr,lg,lb=call("buffs","Slot",screen,child,true)
+    -- On clients supporting previousName, an unchanged long spell name is
+    -- returned from this slot's last read without allocating a new string.
+    local names=reads.buffNames
+    local spell,ms,name,good,fade,counter,cr,cg,cb,limit,lr,lg,lb=call("buffs","Slot",screen,child,true,false,false,names and names[child])
+    if names then names[child]=name end
     if spell then
       info=readResult(reads)
       info[1],info[2],info[3],info[4],info[5],info[6],info[7]=spell,ms,name,good,fade,counter,cr
@@ -502,14 +539,29 @@ local function absolute(node,at)
   node.fields=clone(node.fields or{})
   for _,key in ipairs{"LeftAnchorOffset","RightAnchorOffset","TopAnchorOffset","BottomAnchorOffset","Layout"}do node.fields[key]=nil end
 end
+local function bakedPartyPanel(plan)
+  local rect=plan.rect or EMPTY
+  for _,node in ipairs(plan.children or EMPTY)do
+    local at=node.rect or EMPTY
+    if node.type=="StaticAnimation" and (node.art or EMPTY).animation=="nemesis_Group01"
+      and at.x==0 and at.y==0 and at.w==rect.w and at.h==rect.h then return true end
+  end
+  return false
+end
 -- Normalize shared group semantics without changing the skin's resources.
 -- Only boxed layouts that cannot fit their own resource strips need reflow.
 function M.GroupLayout(plan,instance,R,clientWidth,clientHeight,scale)
   local s=state(instance,"GroupWindow");scale=math.max(.01,number(scale,1))
   local profile=instance.profile or{}
   local source=tostring(profile.source or profile.id or""):lower()
-  local boxedProfile=source=="drakah-pers-adeptus-stock"or source=="nemesis-stock"
-  local insets=R and R.ChromeInsets and R.ChromeInsets(plan,instance,1)or{}
+  -- Nemesis's full-panel sprite contains the borders for the player and five
+  -- members. Keep its authored 24-pixel member spacing, layered health gauges
+  -- and backing artwork on the same coordinates at every display scale.
+  if source=="nemesis-stock" and s.panelPlan~=plan then
+    s.panelPlan,s.bakedPartyPanel=plan,bakedPartyPanel(plan)
+  end
+  local boxedProfile=source=="drakah-pers-adeptus-stock"or source=="nemesis-stock" and not s.bakedPartyPanel
+  local insets=R and R.ChromeInsets and R.ChromeInsets(plan,instance,1)or EMPTY
   local designW,designH=math.max(1,number((plan.rect or{}).w,200)),math.max(1,number((plan.rect or{}).h,100))
   local width=math.max(1,number(clientWidth,designW-number(insets.left)-number(insets.right)))
   local height=math.max(1,number(clientHeight,designH-number(insets.top)-number(insets.bottom)))
@@ -533,7 +585,7 @@ function M.GroupLayout(plan,instance,R,clientWidth,clientHeight,scale)
     end
   end
   local prepared=clone(plan);local rows,nodes={},{};local nested=false
-  local repairFixed=source=="takus-stock"
+  local repairFixed=source=="takus-stock" or source=="nemesis-stock" and s.bakedPartyPanel
   local function geometry(node,parent)
     if R and R.Geometry then
       local at=R.Geometry(node,parent);local r=node.rect or{};local f=node.fields or{};local repaired=false
@@ -742,8 +794,25 @@ function M.GroupLayout(plan,instance,R,clientWidth,clientHeight,scale)
 end
 
 function M.Handles(screen)return families[screen]==true end
+-- Only the pack's own registration enters this scope. An add-on may import
+-- Modern's public xtarget.window with row callbacks, or own another HUD
+-- window entirely. Its original size callback still runs normally.
+local stockExtendedSize=false
+function M.StockExtendedWindow(window)
+  local previous=stockExtendedSize
+  stockExtendedSize=true
+  local ok,why=pcall(window)
+  stockExtendedSize=previous
+  if not ok then error(why,0) end
+end
+function M.BodyOnlySize(screen)
+  if screen~="ExtendedTargetWnd" or not stockExtendedSize then return false end
+  stockExtendedSize=false
+  return true
+end
 function M.Shown(screen,node)
   if node.statusReplaced then return false end
+  if coverageProbe and coverageProbe.screen==screen then return nodeShown(screen,node) end
   if screen=="GroupWindow"and node.statusNativeName then
     local visible=childShown(screen,node.statusNativeName)
     if visible~=nil then return visible end
@@ -788,8 +857,7 @@ function M.CanDraw(screen,plan,instance)
     if screen~="TargetWindow"and not fn("windows","SetText")then return false,"Blocked-buff entry service unavailable"end
     if screen~="TargetWindow"and not fn("windows","Button")then return false,"Buff removal service unavailable"end
   end
-  -- Resolved and prepared graphs are retained by identity. Cache their shape
-  -- only; host capabilities above are rechecked on each call.
+  -- Resolved and prepared graphs are retained by identity.
   if not validGraphs[plan]then
     local count=0
     if not walk(plan,function(node)
@@ -816,7 +884,7 @@ local function indexSource(screen,plan,instance)
   end
   local first,keys,targetRows={},{},{}
   local isCast,isExtended=screen=="CastSpellWnd",screen=="ExtendedTargetWnd"
-  local coverage=buffSlots[screen] and {allNodes={},activeNodes={},leaves={},parents={}} or nil
+  local coverage=buffSlots[screen] and {allNodes={},activeNodes={},leaves={},parents={},stable=source._packColorsNormalized} or nil
   local castNodes,castParents,castAliases={},{},{}
   local extendedNodes,extendedParents={},{}
   local stableGeometry=source._packColorsNormalized and (isCast or isExtended)
@@ -841,6 +909,8 @@ local function indexSource(screen,plan,instance)
     local fields=n.fields or EMPTY
     if stableGeometry and (n.type=="TabBox" or fields.Style_Dividers~=false and
       (n.type=="HorizontalLayoutBox" or n.type=="VerticalLayoutBox"))then stableGeometry=false end
+    if coverage and (n.type=="TabBox" or fields.Style_Dividers~=false and
+      (n.type=="HorizontalLayoutBox" or n.type=="VerticalLayoutBox")) then coverage.stable=false end
     if coverage then coverage.parents[n]=parent end
     local bi=buffIndex(screen,n)
     if bi then choose("buff",n);sourceKey(n,buffKeys[bi]);coverageLeaf(n,bi)end
@@ -983,6 +1053,58 @@ local function liveBuffCoverage(screen,nodes,projection,covered)
       end
     end
   end
+end
+
+-- A fixed tile's coverage changes when its own visibility or the visibility
+-- of a sibling participating in its flow changes. Record exactly the reads
+-- the renderer actually used, including ancestors that hid whole subtrees.
+-- Reuse layout coverage when all of those inputs match, never live buff data.
+local function stableBuffCoverage(record,screen,source,instance,metadata,R,w,h,low,high,nodes)
+  if record and record.w==w and record.h==h and record.renderer==R and record.visit==R.VisitChildren
+    and record.shown==API.windows.ChildShown
+    and record.geometry==R.Geometry and record.low==low and record.high==high and #record.names>0 then
+    local valid=true
+    for _,name in ipairs(record.names)do
+      local value=call("windows","ChildShown",screen,name)
+      if (value==nil and unconstrained or value)~=record.values[name]then valid=false;break end
+    end
+    if valid then return record end
+  end
+  record={w=w,h=h,renderer=R,visit=R.VisitChildren,geometry=R.Geometry,shown=API.windows.ChildShown,screen=screen,low=low,high=high,
+    names={},values={},covered={}}
+  local previous=coverageProbe
+  coverageProbe=record
+  local ok,why=pcall(R.VisitChildren,screen,source,instance,{x=0,y=0,w=w,h=h,s=1},function(node)
+    local keys=metadata.keys[node]
+    if keys then for _,key in ipairs(keys)do record.covered[key]=true end end
+  end,{nodes=nodes,nodesOnly=true})
+  coverageProbe=previous
+  if not ok then error(why,0)end
+  return record
+end
+
+local function missingBuffs(screen,limit,covered,low,high)
+  local missingLow,missingHigh=0,0
+  for n=0,limit-1 do
+    if not covered[buffKeys[n]] and (low and occupiedSlot(low,high,n)
+      or low==nil and call("buffs","Slot",screen,buffIds[n]))then
+      if n<64 then missingLow=missingLow | (1<<n) else missingHigh=missingHigh | (1<<(n-64)) end
+    end
+  end
+  return missingLow,missingHigh
+end
+
+local function missingTargetGauges(covered)
+  local target,aggro=false,false
+  if not covered["gauge:27"]then
+    local _,name,raw=call("character","Gauge",27)
+    target=raw~=nil and raw~=-1 and name~=nil and name~=""
+  end
+  if not covered["gauge:149"]then
+    local _,_,raw=call("character","Gauge",149)
+    aggro=raw~=nil and raw~=-1 and call("character","Label",302)==call("character","Label",28)
+  end
+  return target,aggro
 end
 
 local function sameExtras(previous,extras,button)
@@ -1155,7 +1277,7 @@ local function prepare(screen,plan,instance,R)
   local designW,designH=width,height
   s.layout=nil
   width,height=snapSize(screen,plan,instance,R,width,height)
-  local covered,replaced={},{}
+  local covered=EMPTY
   local firstRow,rowRect=first.row,nil
   local occupiedLow,occupiedHigh
   if buffSlots[screen]then occupiedLow,occupiedHigh=occupiedBuffs(screen)end
@@ -1163,42 +1285,75 @@ local function prepare(screen,plan,instance,R)
   -- Coverage only decides where to add missing live rows. When the host has
   -- no rows, draw the authored graph normally without walking it twice.
   if (not activeRows or activeRows~=0) and (not coverageNodes or coverageNodes[source]) then
-    local function cover(n,at)
-      local keys=sourceKeys[n]
-      if not keys then return end
-      for _,key in ipairs(keys)do covered[key]=true end
-      if at and not rowRect and metadata.targetRows[n]then firstRow,rowRect=n,at end
-    end
     local fixed=fixedBuffCoverage(metadata.coverage,source,sourceKeys,R,width,height)
-    local flat=metadata.extendedFlat and R and R.Geometry
-      and extendedGeometry(metadata.extendedGeometry,source,R,width,height)
     if fixed then
+      -- The possible keys are bounded by the immutable source. Keep their
+      -- hash slots across frames, retiring only the live coverage flags.
+      local coverage=metadata.coverage
+      covered=coverage.fixedCovered
+      if covered then
+        for key in pairs(covered)do covered[key]=false end
+      else covered={};coverage.fixedCovered=covered end
       liveBuffCoverage(screen,fixed,coverageNodes,covered)
-    elseif flat then
-      metadata.extendedGeometry=flat
-      for _,entry in ipairs(extendedCoverage(flat,metadata,(source.fields or{}).Style_VScroll==true))do
-        if (not entry.slot or activeRows&entry.slot.bit~=0) and nodeShown(screen,entry.node,s.extendedShown) then
-          cover(entry.node,entry.at)
+    elseif metadata.coverage and metadata.coverage.stable and R and R.RetainLayout and R.VisitChildren then
+      local record=stableBuffCoverage(metadata.coverage.record,screen,source,instance,metadata,R,width,height,
+        occupiedLow,occupiedHigh,coverageNodes)
+      metadata.coverage.record=record
+      covered=record.covered
+    else
+      covered={}
+      local function cover(n,at)
+        local keys=sourceKeys[n]
+        if not keys then return end
+        for _,key in ipairs(keys)do covered[key]=true end
+        if at and not rowRect and metadata.targetRows[n]then firstRow,rowRect=n,at end
+      end
+      local flat=metadata.extendedFlat and R and R.Geometry and extendedGeometry(metadata.extendedGeometry,source,R,width,height)
+      if flat then
+        metadata.extendedGeometry=flat
+        for _,entry in ipairs(extendedCoverage(flat,metadata,(source.fields or EMPTY).Style_VScroll==true))do
+          if (not entry.slot or activeRows&entry.slot.bit~=0) and nodeShown(screen,entry.node,s.extendedShown) then
+            cover(entry.node,entry.at)
+          end
+        end
+      elseif R and R.VisitChildren then
+        local client={x=0,y=0,w=width,h=height,s=1}
+        local opts=coverageNodes and {nodes=coverageNodes}or nil
+        if metadata.coverage then opts.nodesOnly=true end
+        if screen=="ExtendedTargetWnd"and (source.fields or EMPTY).Style_VScroll==true then
+          -- Existing offscreen rows are reachable by the inherited scroll child.
+          -- Do not replace their anchored rectangles with small duplicate gauges.
+          opts={nodes=coverageNodes,clip={x=0,y=0,w=math.huge,h=math.huge,s=1}}
+        end
+        R.VisitChildren(screen,source,instance,client,cover,opts)
+      else
+        -- A real source graph is checked through resolved placements.
+        walk(source,function(n)if shown(screen,id(n))and number((n.rect or EMPTY).w)>0 and number((n.rect or EMPTY).h)>0 then cover(n)end end)
+      end
+    end
+  end
+  local limit=buffSlots[screen]
+  local missingLow,missingHigh,needsTarget,needsAggro
+  local buffShape
+  if limit then
+    missingLow,missingHigh=missingBuffs(screen,limit,covered,occupiedLow,occupiedHigh)
+    if screen=="TargetWindow" then needsTarget,needsAggro=missingTargetGauges(covered) end
+    if metadata.coverage.stable then
+      local shapes=metadata.coverage.shapes
+      if not shapes then shapes={};metadata.coverage.shapes=shapes end
+      for i,shape in ipairs(shapes)do
+        if shape.low==missingLow and shape.high==missingHigh and shape.target==needsTarget
+          and shape.aggro==needsAggro and shape.w==width and shape.h==height and shape.button==button then
+          if i>1 then table.remove(shapes,i);table.insert(shapes,1,shape) end
+          s.prepared,s.width,s.height=shape.plan,shape.width+insetW,shape.height+insetH
+          return s.prepared,s.width,s.height
         end
       end
-    elseif R and R.VisitChildren then
-      local client={x=0,y=0,w=width,h=height,s=1}
-      local opts=coverageNodes and {nodes=coverageNodes}or nil
-      if metadata.coverage then opts.nodesOnly=true end
-      if screen=="ExtendedTargetWnd"and (source.fields or{}).Style_VScroll==true then
-        -- Existing offscreen rows are reachable by the inherited scroll child.
-        -- Do not replace their anchored rectangles with small duplicate gauges.
-        opts={nodes=coverageNodes,clip={x=0,y=0,w=math.huge,h=math.huge,s=1}}
-      end
-      R.VisitChildren(screen,source,instance,client,cover,opts)
-    else
-      -- Isolated presenter fixtures may not provide the renderer traversal.
-      -- A real source graph is always checked through resolved placements.
-      walk(source,function(n)if shown(screen,id(n))and number((n.rect or{}).w)>0 and number((n.rect or{}).h)>0 then cover(n)end end)
+      buffShape={low=missingLow,high=missingHigh,target=needsTarget,aggro=needsAggro,w=width,h=height,button=button}
     end
   end
   local extraX,extraY,extraHeight=0,height,0
-  local extras={}
+  local extras,replaced={},{}
   local function append(template,name,kind,eq,key)
     local measured=key=="target row"and rowRect or template and template.rect
     local fallbackW=not template and kind=="Gauge"and math.max(80,width)or 24
@@ -1209,12 +1364,10 @@ local function prepare(screen,plan,instance,R)
     width=math.max(width,extraX+w);height=math.max(height,extraY+h)
     extraX=extraX+w+3;extraHeight=math.max(extraHeight,h)
   end
-  local limit=buffSlots[screen]
   if limit then
     for n=0,limit-1 do
       local key,child=buffKeys[n],buffIds[n]
-      if not covered[key] and (occupiedLow and occupiedSlot(occupiedLow,occupiedHigh,n)
-        or occupiedLow==nil and call("buffs","Slot",screen,child))then
+      if occupiedSlot(missingLow,missingHigh,n)then
         replaced[key]=true;append(first.buff,child,"Button",nil,"buff")
       end
     end
@@ -1236,20 +1389,11 @@ local function prepare(screen,plan,instance,R)
       end
     end
   end
-  if screen=="TargetWindow"then
-    if not covered["gauge:27"]then
-      local _,name,raw=call("character","Gauge",27)
-      if raw and raw~=-1 and name and name~=""then
-        replaced["gauge:27"]=true;append(first.gauge,"Hailstone_TargetOfTarget","Gauge",27,"target of target")
-      end
-    end
-    if not covered["gauge:149"]then
-      local _,_,aggro=call("character","Gauge",149)
-      if aggro and aggro~=-1 and call("character","Label",302)==call("character","Label",28)then
-        replaced["gauge:149"]=true
-        append(first.gauge,"Hailstone_TargetAggro","Gauge",149,"target aggro")
-      end
-    end
+  if needsTarget then
+    replaced["gauge:27"]=true;append(first.gauge,"Hailstone_TargetOfTarget","Gauge",27,"target of target")
+  end
+  if needsAggro then
+    replaced["gauge:149"]=true;append(first.gauge,"Hailstone_TargetAggro","Gauge",149,"target aggro")
   end
   -- Growing a source client for extra slots must not resurrect an earlier
   -- clipped/hidden definition of the same control and create duplicate input.
@@ -1258,13 +1402,16 @@ local function prepare(screen,plan,instance,R)
   if #extras>0 then
     -- Target selection can alternate between the same few supplemental
     -- shapes. Keep their prepared graphs while live values are read at draw.
-    local generated=s.generated
-    if not generated then generated={};s.generated=generated end
-    for i,entry in ipairs(generated)do
-      if sameExtras(entry,extras,button)then
-        prepared=entry.plan
-        if i>1 then table.remove(generated,i);table.insert(generated,1,entry) end
-        break
+    local generated
+    if not buffShape then
+      generated=s.generated
+      if not generated then generated={};s.generated=generated end
+      for i,entry in ipairs(generated)do
+        if sameExtras(entry,extras,button)then
+          prepared=entry.plan
+          if i>1 then table.remove(generated,i);table.insert(generated,1,entry)end
+          break
+        end
       end
     end
     if prepared==source then
@@ -1309,12 +1456,20 @@ local function prepare(screen,plan,instance,R)
         if extra.key=="book"then n.text="Spell book"end
         prepared.children[#prepared.children+1]=n
       end
-      table.insert(generated,1,{plan=prepared,extras=extras,button=button})
-      if #generated>4 then table.remove(generated) end
+      if generated then
+        table.insert(generated,1,{plan=prepared,extras=extras,button=button})
+        if #generated>4 then table.remove(generated) end
+      end
       if R and R.RetainLayout then R.RetainLayout(prepared)end
     end
   end
   s.prepared,s.width,s.height=prepared,width+insetW,height+insetH
+  if buffShape then
+    buffShape.plan,buffShape.width,buffShape.height=prepared,width,height
+    local shapes=metadata.coverage.shapes
+    table.insert(shapes,1,buffShape)
+    if #shapes>4 then table.remove(shapes)end
+  end
   if stamp then
     s.layout={stamp=stamp,revision=revision,renderer=R,visit=R.VisitChildren,measure=R.MeasureChildren,geometry=R.Geometry,
       designW=designW,designH=designH,button=button,plan=prepared,width=width,height=height,
@@ -1456,9 +1611,10 @@ end
 
 local function fitGroupName(R,instance,node,record,name,available)
   if not R.MeasureText then return name end
+  local revision=ui.GetIO().fontRevision
   local previous=record.fittedName
   if previous and previous.node==node and previous.measure==R.MeasureText and
-    previous.text==name and previous.available==available then return previous.result end
+    previous.text==name and previous.available==available and previous.revision==revision then return previous.result end
   local fitted=name
   if R.MeasureText(instance,node,name)>available then
     if R.MeasureText(instance,node,"...")>available then fitted=""
@@ -1471,7 +1627,7 @@ local function fitGroupName(R,instance,node,record,name,available)
       fitted=result.."..."
     end
   end
-  record.fittedName={node=node,measure=R.MeasureText,text=name,available=available,result=fitted}
+  record.fittedName={node=node,measure=R.MeasureText,text=name,available=available,revision=revision,result=fitted}
   return fitted
 end
 
@@ -1542,9 +1698,16 @@ local function drawRow(screen,node,box,instance,R,row,canonical,hpLabel,extended
   end
   if hover then
     if not ui.GetIO().alt and ui.IsItemClicked(ui.Mouse.Right)then
-      resetReads()
-      call("windows","ClickChild",screen,group and canonical or extendedRows[row+1].role,group and "right"or "rightup")
-      consume(instance)
+      -- A legacy row can be built from overlapping gauge slices. Each slice
+      -- still paints and reports hover, but the context action belongs to the
+      -- row and the one physical press that opened its menu.
+      local frame=ui.GetFrameCount()
+      if rec.rightFrame~=frame then
+        rec.rightFrame=frame
+        resetReads()
+        call("windows","ClickChild",screen,group and canonical or extendedRows[row+1].role,group and "right"or "rightup")
+        consume(instance)
+      end
     end
     if group then
       local tips=""
@@ -1710,7 +1873,23 @@ local function skipEmptyBuff(screen,node)
   local slot=control and (control.label or control.buff)
   if not slot then return false end
   local low,high=readOccupied(reads,screen)
-  return low~=false and not occupiedSlot(low,high,slot)
+  if low~=false then return not occupiedSlot(low,high,slot) end
+  -- Older hosts have only Slot. Its results are already scoped to this paint,
+  -- so the same read can reject an empty control and paint a filled one.
+  if node._packColorsNormalized then return not buffInfo(screen,buffIds[slot],false,slot) end
+  return false
+end
+-- Only omit fully clipped controls whose painters can have no pending input.
+-- Custom widgets and generic source controls still receive their callbacks.
+function M.CullClipped(screen,node)
+  local reads=drawReads
+  if not reads or reads.screen~=screen or not node._packColorsNormalized or node.children and #node.children>0 then return false end
+  local passive=reads.extendedInteractive==false or reads.groupInteractive==false or
+    reads.buffInteractive==false or reads.castInteractive==false
+  if not passive then return false end
+  local control=classifyDraw(screen,node,drawMetadata[screen])
+  return control and not not (control.row or control.buff or control.label or control.target
+    or control.gem or control.book or control.decorate) or false
 end
 function M.DrawControl(screen,node,box,instance,R)
   local metadata=drawMetadata[screen]
@@ -1829,19 +2008,21 @@ end
 local function paintPrepared(screen,plan,instance,client,R)
   plan=passiveExtendedPlan(screen,plan,instance,R)
   setBuffGeometry(screen,plan,instance,client,R)
-  if not buffSlots[screen] then return R.Draw(screen,plan,instance,client,M)end
+  if not buffSlots[screen] then return R.Draw(screen,plan,instance,client,M,nil,client.viewport)end
   local s=state(instance,screen)
   local reads=drawReads
   -- These items use only mouse input. Still submit a held item when the
   -- pointer leaves the window, so releasing it follows ImGui's normal path.
   reads.buffInteractive=not plan._packColorsNormalized or not windowHovered or s.buffHeld or windowHovered()
   reads.buffActive=nil
-  local skip=API.buffs and type(API.buffs.Occupied)=="function" and skipEmptyBuff or nil
-  local drawn,why=R.Draw(screen,plan,instance,client,M,skip)
+  s.buffNames=s.buffNames or {}
+  reads.buffNames=s.buffNames
+  local drawn,why=R.Draw(screen,plan,instance,client,M,skipEmptyBuff,client.viewport)
   s.buffHeld=reads.buffActive
   return drawn,why
 end
 local function drawPrepared(screen,plan,instance,client,R)
+  local readPool=readPools[screen]
   local index=#readPool
   local reads=readPool[index]
   if reads then readPool[index]=nil
@@ -1881,7 +2062,7 @@ local function drawPrepared(screen,plan,instance,client,R)
     reads.groupState,reads.groupActive,reads.groupInteractive=nil,nil,nil
   end
   drawReads=reads.previous
-  reads.screen,reads.previous,reads.buffLayout=nil,nil,nil
+  reads.screen,reads.previous,reads.buffLayout,reads.buffNames,reads.buffInteractive=nil,nil,nil,nil,nil
   clearReads(reads)
   if #readPool<4 then readPool[#readPool+1]=reads end
   if not ok then error(drawn,0)end
@@ -1903,7 +2084,7 @@ function M.Draw(screen,plan,instance,client,R)
       local visible=ui.BeginChild("##source-group-rows",client.w,client.h,false,0)
       local x,y=ui.GetCursorScreenPos();local width,height=ui.GetContentRegionAvail()
       prepared=M.GroupLayout(plan,instance,R,width/scale,height/scale,scale)
-      local virtual={x=x,y=y,w=width,h=math.max(height,prepared.rect.h*scale),s=scale}
+      local virtual={x=x,y=y,w=width,h=math.max(height,prepared.rect.h*scale),s=scale,viewport=client.viewport or client}
       local success,drawn,reason=true,true,nil
       if visible then success,drawn,reason=pcall(drawPrepared,screen,prepared,instance,virtual,R)end
       if visible then ui.SetCursorScreenPos(x,y);ui.Dummy(virtual.w,virtual.h)end
