@@ -4,6 +4,62 @@ The normal addon ships all twenty Lua layout sets. Startup uses its installed
 `lib/layouts/` modules and approved Default inheritance, without a local compiler
 or private `ui-data/` setup. No XML renderer is shipped or used.
 
+## Preview 9 renderer consolidation
+
+The standard package renders all twenty interfaces through the client Lua API.
+Frame instructions keep authored piece order, tint and atlas coordinates. The
+renderer retains piece geometry by size and scale and resolves the current
+texture handle each frame. Extended Target reuses authored coverage and geometry
+while reading live values and handling native window actions. HUD placement
+preserves source coordinates, saved moves, and source-order tie breaks when it
+searches for a position around existing windows.
+
+The Preview 8 to Preview 9 managed upgrade preserved the saved-layout fixture.
+The Preview 9 archive booted all twenty interfaces and resolved 3,281 layout
+graphs. All 968 interface descriptors, presentation modules and artwork files
+compared byte-for-byte with Preview 8. Tests cover atlas replacement, animated
+pieces, live target data, hover and release, nested draw scopes, and placement
+with ties and unavoidable overlap.
+
+The focused chrome benchmark used five paired warmed runs of 2,500 Lua frames
+with 12 windows and 210 sprite quads per frame. Median idle chrome time fell from
+0.300 to 0.108 ms/frame, with allocation falling from 16.898 KB/frame to zero.
+Moving and fading the windows took 0.433 versus 0.122 ms/frame and allocated
+58.688 versus 0.703 KB/frame. Closed windows issued no artwork lookups or draws
+and allocated zero in either version. The fixture used a stub host and produced
+identical draw traces.
+
+The placement solver returned the same window rectangles as Preview 8 over 220
+deterministic dense layouts, including saved positions, fractional scale,
+overlap fallback and clamped duplicates. Two runs per version averaged about
+28.0 and 0.90 ms per solve respectively, with 97% fewer Lua bytes allocated per
+solve.
+
+The installed packages produced identical raster images and visible triangle
+streams for all twenty populated HUDs in a headless client fixture. Default,
+Duxa UI and Lodidodi also matched with Inventory open. These comparisons use
+synthetic gameplay data and exercise actual client drawing. Live gameplay and
+direct comparisons against the original client remain outside this check.
+
+The populated Default HUD used the same host, data and settings, with two
+warmed 240-frame runs per variant in pack, companion, candidate, candidate,
+companion, pack order. Values are headless Lua CPU measurements.
+
+| Default HUD | Preview 8 | Preview 8 with native companion | Preview 9 |
+| --- | ---: | ---: | ---: |
+| Steady median draw time | 6.976 ms | 5.810 ms | 5.566 ms |
+| Steady p95 draw time | 8.446 ms | 6.646 ms | 7.367 ms |
+| Steady Lua bytes/frame | 129,576 | 131,965 | 100,453 |
+| Changing targets median draw time | 7.506 ms | 7.125 ms | 5.604 ms |
+| Changing targets p95 draw time | 20.691 ms | 18.089 ms | 6.835 ms |
+
+With target IDs and health changing, Preview 8 and Preview 9 had matching
+rasters and triangle streams at frame 240. The standalone versions went from
+23.377 to 7.593 ms at p99 and from 156,770 to 101,810 Lua bytes/frame. The
+earlier DLL replay was faster for idle Extended Target in isolation: 0.567 ms
+median against Preview 9's 1.096 ms. Stable native row data is read every draw
+in Preview 9 so updates and interaction use the same renderer.
+
 ## Preview 4 drawing and lifecycle regressions
 
 Currency controls exercise authored `DecalOffset`/`DecalSize` at multiple scales,

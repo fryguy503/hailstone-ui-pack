@@ -28,13 +28,12 @@ end
 local groupFontSamples={{font=1},{font=2},{font=3}}
 local extendedRows={}
 for row=0,19 do
-  extendedRows[row+1]={name="ETW_Gauge"..row,key="row:"..row,eq=42+row,bit=1<<row}
+  extendedRows[row+1]={name="ETW_Gauge"..row,role="ETW_Role"..row,key="row:"..row,eq=42+row,bit=1<<row}
 end
 local gemIds,gemKeys={},{}
 for gem=0,11 do gemIds[gem],gemKeys[gem]="CSPW_Spell"..gem,"gem:"..gem end
 local gemOrientationChildren={CSPW_HorizontalOrientationBook=true,CSPW_HorizontalOrientationTemplate=true,
   CSPW_VerticalOrientationTemplate=true}
-local retainedCallObserver
 local function fn(module,name)
   local t=API[module]
   if API.Supports and not API.Supports(module,name) then return nil end
@@ -45,8 +44,6 @@ local function call(module,name,...)
   local f=methods and rawget(methods,name)
   if type(f)~="function"then f=fn(module,name)end
   if type(f)=="function"then
-    -- Gauge and visibility snapshots record from their scope caches below.
-    if retainedCallObserver and name~="Gauge" and name~="ChildShown" then return retainedCallObserver(module,name,f,...) end
     return f(...)
   end
 end
@@ -175,15 +172,16 @@ local function childShown(screen,child)
     value=call("windows","ChildShown",screen,child)
     reads.shown[child]=value==nil and unconstrained or value
   elseif value==unconstrained then value=nil end
-  if reads.retainWatch then reads.retainWatch.shown[child]=value==nil and unconstrained or value end
   return value
 end
 local function shown(screen,child)
   return childShown(screen,child)~=false
 end
-local function nodeShown(screen,node)
-  local visible=childShown(screen,id(node))
-  if visible==nil then return not node.fields or node.fields.Visible~=false end
+local function nodeShown(screen,node,visibility)
+  local name=id(node)
+  local visible=visibility and visibility[name]
+  if visible==nil then visible=childShown(screen,name) end
+  if visible==nil or visible==unconstrained then return (node.fields or EMPTY).Visible~=false end
   return visible~=false
 end
 local function enabled(screen,child)
@@ -238,7 +236,6 @@ local function gaugeInfo(screen,kind)
   if not reads or reads.screen~=screen then return call("character","Gauge",kind)end
   local info=reads.gauges[kind]
   if info then
-    if reads.retainWatch then reads.retainWatch.gauges[kind]=info end
     return table.unpack(info,1,6)
   end
   local slot=screen=="GroupWindow" and groupGaugeSlots[kind]
@@ -263,7 +260,6 @@ local function gaugeInfo(screen,kind)
   info=readResult(reads)
   info[1],info[2],info[3],info[4],info[5],info[6]=call("character","Gauge",kind)
   reads.gauges[kind]=info
-  if reads.retainWatch then reads.retainWatch.gauges[kind]=info end
   return table.unpack(info,1,6)
 end
 local function hit(screen,child,box,on,withActive,hitId)
@@ -432,7 +428,7 @@ local function rowFor(screen,node)
     if node.type=="Screen"or node.type=="LayoutBox"or node.type=="TileLayoutBox"
       or node.type=="HorizontalLayoutBox"or node.type=="VerticalLayoutBox"or node.type=="TemplateContainer"then return nil end
     local n=tonumber(name:match("^ETW_[%a]+(%d+)$"))
-    if n and n>=0 and n<20 then return n,"ETW_Gauge"..n end
+    if n and n>=0 and n<20 then return n,extendedRows[n+1].name end
     local eq=tonumber(node.gaugeEqType or node.eqType)
     if node.type=="Gauge"and eq then
       for _,base in ipairs{42,62,82}do if eq>=base and eq<base+20 then return eq-base,"ETW_Gauge"..(eq-base)end end
@@ -759,7 +755,11 @@ function M.Shown(screen,node)
       if not nativeVisibility(screen,node)then return (node.fields or EMPTY).Visible~=false end
       if screen=="ExtendedTargetWnd"then
         local slot=nativeExtendedSlot(node)
-        if slot and childShown(screen,slot.name)==false then return false end
+        if slot then
+          if drawReads.extendedShown then
+            if drawReads.extendedState.extendedActiveRows&slot.bit==0 then return false end
+          elseif childShown(screen,slot.name)==false then return false end
+        end
       end
     end
     return nodeShown(screen,node)
@@ -878,6 +878,19 @@ local function indexSource(screen,plan,instance)
       if node.children and #node.children>0 then extendedFlat=false;break end
     end
   end
+  local extendedAliases
+  if extendedFlat and stableGeometry then
+    extendedAliases={}
+    local names={}
+    for node in pairs(targetRows)do
+      local name=id(node)
+      local slot=nativeExtendedSlot(node)
+      if (not slot or name~=slot.name) and not names[name] then
+        extendedAliases[#extendedAliases+1]=name
+        names[name]=true
+      end
+    end
+  end
   if fixedExtended then
     for n in pairs(extendedNodes)do
       local name=id(n)
@@ -895,7 +908,7 @@ local function indexSource(screen,plan,instance)
     -- A packed graph with many extra aliases can use the general traversal.
     if #castVisibility>25 then stableGeometry=false end
   end
-  return {plan=source,original=plan,first=first,keys=keys,targetRows=targetRows,extendedFlat=extendedFlat,
+  return {plan=source,original=plan,first=first,keys=keys,targetRows=targetRows,extendedFlat=extendedFlat,extendedAliases=extendedAliases,
     coverage=coverage,castNodes=isCast and castNodes or nil,castVisibility=castVisibility,
     stableGeometry=stableGeometry,fixedExtended=fixedExtended,extendedNodes=isExtended and extendedNodes or nil,
     compound=isExtended and stableGeometry and indexCompoundGauges(source)}
@@ -993,7 +1006,7 @@ local function extendedGeometry(record,plan,R,width,height)
   local client={x=0,y=0,w=width,h=height,s=1}
   for _,node in ipairs(plan.children)do
     local at=R.Geometry(node,client)
-    entries[#entries+1]={node=node,at=at,slot=nativeExtendedSlot(node)}
+    entries[#entries+1]={node=node,at=at,slot=nativeExtendedSlot(node),name=id(node)}
   end
   return {plan=plan,geometry=R.Geometry,width=width,height=height,entries=entries}
 end
@@ -1027,6 +1040,24 @@ local function extendsBounds(record)
   return right,bottom
 end
 
+local function visibleExtent(screen,entries,edge,default)
+  -- These lists are sorted by distance past the authored edge. Poll only
+  -- candidates that could extend it rather than all 20 slots on every size.
+  for _,entry in ipairs(entries)do
+    local slot=entry.slot
+    local value
+    if slot then value=childShown(screen,slot.name) end
+    if value~=false then
+      local visible
+      if slot and entry.name==slot.name then
+        visible=value==true or (entry.node.fields or EMPTY).Visible~=false
+      else visible=nodeShown(screen,entry.node) end
+      if visible then return entry[edge] end
+    end
+  end
+  return default
+end
+
 local function extendedActiveRows(screen,overrides)
   local active,explicit=0,0
   for _,row in ipairs(extendedRows)do
@@ -1052,10 +1083,28 @@ local function castVisibility(screen,children,visibility)
   return stamp
 end
 
-local function geometryMatches(cache,stamp,R,w,h,button)
+local function extendedLayoutRevision(screen,metadata,shown,state)
+  local aliases=metadata.extendedAliases
+  if not aliases then return nil end
+  local revision=state.extendedLayoutRevision or 0
+  local changed=false
+  for _,name in ipairs(aliases)do
+    local value=childShown(screen,name)
+    if value==nil then value=unconstrained end
+    if shown[name]~=value then
+      shown[name]=value
+      changed=true
+    end
+  end
+  if changed then revision=revision+1 end
+  state.extendedLayoutRevision=revision
+  return revision
+end
+
+local function geometryMatches(cache,stamp,revision,R,w,h,button)
   return cache and cache.stamp==stamp and cache.renderer==R and cache.visit==R.VisitChildren
     and cache.measure==R.MeasureChildren and cache.geometry==R.Geometry and cache.designW==w
-    and cache.designH==h and cache.button==button
+    and cache.designH==h and cache.button==button and cache.revision==revision
 end
 
 -- Keep every authored node in place. Resolve live coverage every frame and
@@ -1069,6 +1118,7 @@ local function prepare(screen,plan,instance,R)
   if not metadata or metadata.original~=plan then
     metadata=indexSource(screen,plan,instance);s.sourceMetadata=metadata;s.generated=nil;s.layout=nil
     if s.castShown then wipe(s.castShown);s.castShownValid=false end
+    if s.extendedShown then wipe(s.extendedShown);s.extendedShownValid=false end
   end
   local source,first,sourceKeys=metadata.plan,metadata.first,metadata.keys
   local insets=R and R.ChromeInsets and R.ChromeInsets(plan,instance,1)or{}
@@ -1076,11 +1126,12 @@ local function prepare(screen,plan,instance,R)
   local insetH=number(insets.top)+number(insets.bottom)
   local width=math.max(1,number((plan.rect or {}).w,200)-insetW)
   local height=math.max(1,number((plan.rect or {}).h,100)-insetH)
-  local activeRows,explicitRows
+  local activeRows,explicitRows,revision
   if screen=="ExtendedTargetWnd"then
     if not s.extendedShown then s.extendedShown={} end
     activeRows,explicitRows=extendedActiveRows(screen,s.extendedShown)
     s.extendedActiveRows=activeRows
+    revision=extendedLayoutRevision(screen,metadata,s.extendedShown,s)
     s.extendedShownValid=true
   end
   local stamp
@@ -1091,12 +1142,12 @@ local function prepare(screen,plan,instance,R)
       if not s.castShown then s.castShown={} end
       stamp=castVisibility(screen,metadata.castVisibility,s.castShown)
       s.castShownValid=true
-    elseif metadata.fixedExtended then stamp=activeRows | (explicitRows<<#extendedRows)
+    elseif metadata.fixedExtended or revision then stamp=activeRows | (explicitRows<<#extendedRows)
     elseif activeRows==0 and not metadata.extendedFlat then stamp=0 end
   end
   local button=instance.style and instance.style.button
   button=type(button)=="table"and button.template or button
-  if stamp and geometryMatches(s.layout,stamp,R,width,height,button)then
+  if stamp and geometryMatches(s.layout,stamp,revision,R,width,height,button)then
     local layout=s.layout
     s.prepared,s.width,s.height=layout.plan,layout.width+insetW,layout.height+insetH
     return s.prepared,s.width,s.height
@@ -1126,7 +1177,7 @@ local function prepare(screen,plan,instance,R)
     elseif flat then
       metadata.extendedGeometry=flat
       for _,entry in ipairs(extendedCoverage(flat,metadata,(source.fields or{}).Style_VScroll==true))do
-        if (not entry.slot or activeRows&entry.slot.bit~=0) and nodeShown(screen,entry.node) then
+        if (not entry.slot or activeRows&entry.slot.bit~=0) and nodeShown(screen,entry.node,s.extendedShown) then
           cover(entry.node,entry.at)
         end
       end
@@ -1204,56 +1255,68 @@ local function prepare(screen,plan,instance,R)
   -- clipped/hidden definition of the same control and create duplicate input.
   -- Copy only affected paths; original compiled nodes remain immutable.
   local prepared=source
-  if #extras==0 then s.generated=nil
-  elseif sameExtras(s.generated,extras,button)then prepared=s.generated.plan
-  else
-    prepared={};for k,v in pairs(source)do prepared[k]=v end
-    prepared.children={}
-    local function suppress(n)
-      local hidden=false
-      local keys=sourceKeys[n]
-      if keys then for _,key in ipairs(keys)do if replaced[key]then hidden=true;break end end end
-      local oldChildren,children=n.children,nil
-      if oldChildren then
-        for i,child in ipairs(oldChildren)do
-          local value=suppress(child)
-          if value~=child and not children then
-            children={}
-            for j=1,i-1 do children[j]=oldChildren[j]end
+  if #extras>0 then
+    -- Target selection can alternate between the same few supplemental
+    -- shapes. Keep their prepared graphs while live values are read at draw.
+    local generated=s.generated
+    if not generated then generated={};s.generated=generated end
+    for i,entry in ipairs(generated)do
+      if sameExtras(entry,extras,button)then
+        prepared=entry.plan
+        if i>1 then table.remove(generated,i);table.insert(generated,1,entry) end
+        break
+      end
+    end
+    if prepared==source then
+      prepared={};for k,v in pairs(source)do prepared[k]=v end
+      prepared.children={}
+      local function suppress(n)
+        local hidden=false
+        local keys=sourceKeys[n]
+        if keys then for _,key in ipairs(keys)do if replaced[key]then hidden=true;break end end end
+        local oldChildren,children=n.children,nil
+        if oldChildren then
+          for i,child in ipairs(oldChildren)do
+            local value=suppress(child)
+            if value~=child and not children then
+              children={}
+              for j=1,i-1 do children[j]=oldChildren[j]end
+            end
+            if children then children[i]=value end
           end
-          if children then children[i]=value end
         end
+        if not hidden and not children then return n end
+        local out={};for k,v in pairs(n)do out[k]=v end
+        out.children=children or oldChildren;out.statusReplaced=hidden or n.statusReplaced
+        return out
       end
-      if not hidden and not children then return n end
-      local out={};for k,v in pairs(n)do out[k]=v end
-      out.children=children or oldChildren;out.statusReplaced=hidden or n.statusReplaced
-      return out
-    end
-    for i,n in ipairs(source.children)do prepared.children[i]=suppress(n)end
-    for _,extra in ipairs(extras)do
-      local n
-      if extra.template then n=clone(extra.template)
-      else
-        diagnostic(instance,screen,"missing-template:"..extra.key,"Additional "..extra.key.." uses this skin's shared control artwork")
-        n={art={animation="",background="",template="",drawTemplate=""},font=3,colors={},text="",
-          fields={ButtonDrawTemplate=button,SpellGemDrawTemplate={Holder="A_SpellGemHolder",Background="A_SpellGemBackground",Highlight="A_SpellGemHighlight"}}}
+      for i,n in ipairs(source.children)do prepared.children[i]=suppress(n)end
+      for _,extra in ipairs(extras)do
+        local n
+        if extra.template then n=clone(extra.template)
+        else
+          diagnostic(instance,screen,"missing-template:"..extra.key,"Additional "..extra.key.." uses this skin's shared control artwork")
+          n={art={animation="",background="",template="",drawTemplate=""},font=3,colors={},text="",
+            fields={ButtonDrawTemplate=button,SpellGemDrawTemplate={Holder="A_SpellGemHolder",Background="A_SpellGemBackground",Highlight="A_SpellGemHighlight"}}}
+        end
+        n.name,n.item,n.type=extra.name,extra.name,extra.kind;n.children={}
+        n.eqType,n.gaugeEqType=extra.eq or "",extra.eq or ""
+        n.fields=n.fields or {};n.fields.ScreenID=extra.name;n.fields.Visible=true
+        n.rect={x=extra.x,y=extra.y,w=extra.w,h=extra.h}
+        n.anchors={topToTop=true,bottomToTop=true,leftToLeft=true,rightToLeft=true,top=0,bottom=0,left=0,right=0,
+          explicit={top=false,bottom=false,left=false,right=false}}
+        n.statusExtra=extra.key
+        if extra.key=="book"then n.text="Spell book"end
+        prepared.children[#prepared.children+1]=n
       end
-      n.name,n.item,n.type=extra.name,extra.name,extra.kind;n.children={}
-      n.eqType,n.gaugeEqType=extra.eq or "",extra.eq or ""
-      n.fields=n.fields or {};n.fields.ScreenID=extra.name;n.fields.Visible=true
-      n.rect={x=extra.x,y=extra.y,w=extra.w,h=extra.h}
-      n.anchors={topToTop=true,bottomToTop=true,leftToLeft=true,rightToLeft=true,top=0,bottom=0,left=0,right=0,
-        explicit={top=false,bottom=false,left=false,right=false}}
-      n.statusExtra=extra.key
-      if extra.key=="book"then n.text="Spell book"end
-      prepared.children[#prepared.children+1]=n
+      table.insert(generated,1,{plan=prepared,extras=extras,button=button})
+      if #generated>4 then table.remove(generated) end
+      if R and R.RetainLayout then R.RetainLayout(prepared)end
     end
-    s.generated={plan=prepared,extras=extras,button=button}
-    if R and R.RetainLayout then R.RetainLayout(prepared)end
   end
   s.prepared,s.width,s.height=prepared,width+insetW,height+insetH
   if stamp then
-    s.layout={stamp=stamp,renderer=R,visit=R.VisitChildren,measure=R.MeasureChildren,geometry=R.Geometry,
+    s.layout={stamp=stamp,revision=revision,renderer=R,visit=R.VisitChildren,measure=R.MeasureChildren,geometry=R.Geometry,
       designW=designW,designH=designH,button=button,plan=prepared,width=width,height=height,
       contentStable=not activeRows or activeRows==0}
   end
@@ -1273,14 +1336,7 @@ function M.ContentSize(screen,plan,instance,R)
       if flat then
         s.extendedExtent=flat
         local right,bottom=extendsBounds(flat)
-        local active=(#right>0 or #bottom>0) and extendedActiveRows(screen) or 0
-        for _,entry in ipairs(right)do
-          if (not entry.slot or active&entry.slot.bit~=0) and nodeShown(screen,entry.node) then w=entry.right;break end
-        end
-        for _,entry in ipairs(bottom)do
-          if (not entry.slot or active&entry.slot.bit~=0) and nodeShown(screen,entry.node) then h=entry.bottom;break end
-        end
-        return w,h
+        return visibleExtent(screen,right,"right",w),visibleExtent(screen,bottom,"bottom",h)
       end
     end
     local s=instance.statusPresenters and instance.statusPresenters[screen]
@@ -1438,7 +1494,8 @@ local function drawRow(screen,node,box,instance,R,row,canonical,hpLabel,extended
   end
   local options
   if hpLabel then
-    options={caption=call("character","Label",151+row)or""}
+    options=reads and reads.extendedCaption or {}
+    options.caption=call("character","Label",151+row)or""
   elseif group and node.statusGroupName and node.statusGroupFitName then
     rec=rowRecord(instance,screen,canonical)
     local _,name,raw=gaugeInfo(screen,10+row)
@@ -1486,7 +1543,7 @@ local function drawRow(screen,node,box,instance,R,row,canonical,hpLabel,extended
   if hover then
     if not ui.GetIO().alt and ui.IsItemClicked(ui.Mouse.Right)then
       resetReads()
-      call("windows","ClickChild",screen,group and canonical or "ETW_Role"..row,group and "right"or "rightup")
+      call("windows","ClickChild",screen,group and canonical or extendedRows[row+1].role,group and "right"or "rightup")
       consume(instance)
     end
     if group then
@@ -1496,7 +1553,7 @@ local function drawRow(screen,node,box,instance,R,row,canonical,hpLabel,extended
         if tip and tip~=""then tips=tips=="" and tip or tips.."\n"..tip end
       end
       tooltip(screen,canonical,tips)
-    else tooltip(screen,"ETW_Role"..row)end
+    else tooltip(screen,extendedRows[row+1].role)end
   end
   return true
 end
@@ -1633,7 +1690,7 @@ local function classifyDraw(screen,node,cache)
       local kind=tonumber(node.gaugeEqType or node.eqType)
       if kind and kind>=42 and kind<102 then result.extendedKind=kind end
     end
-    if buff or target or row and screen=="GroupWindow" then
+    if buff or target or row then
       result.name,result.hitId=name,"##source-status:"..screen..":"..name
     end
     if decorate then
@@ -1769,194 +1826,9 @@ local function passiveExtendedPlan(screen,plan,instance,R)
   return visible
 end
 
--- A quiet Extended Target body is a good candidate for retaining its exact
--- draw commands. Interactive frames and changing model values still use the
--- original presenter, which owns layout, order, actions and texture lookup.
-local retainedTypes={Screen=true,Page=true,LayoutBox=true,TemplateContainer=true,
-  Label=true,StaticText=true,StaticHeader=true,StaticFrame=true,
-  StaticAnimation=true,StaticTintedBlendAnimation=true,Gauge=true,TileLayoutBox=true}
-local retainedGraphs=setmetatable({},{__mode="k"})
-local nativeReplay,nextReplayProbe
-
-local function findNativeReplay(frame)
-  if nativeReplay then return nativeReplay end
-  if nextReplayProbe and frame<nextReplayProbe then return end
-  nextReplayProbe=frame+60
-  local plugins=API.plugins
-  local plugin=plugins and plugins.Get and plugins.Get("plugin:ui-pack-native")
-  if not plugin or type(plugin.Version)~="function" or plugin.Version()~=2 then return end
-  local capture,finish,begin,replay=plugin.BeginCapture,plugin.EndCapture,plugin.BeginReplay,plugin.EndReplay
-  if type(capture)~="function" or type(finish)~="function" or type(begin)~="function" or type(replay)~="function" then return end
-  nativeReplay={capture=capture,finish=finish,begin=begin,replay=replay}
-  return nativeReplay
-end
-
-local function retainedGraph(plan)
-  local validated=retainedGraphs[plan]
-  if validated~=nil then return validated end
-  validated=plan._packColorsNormalized==true and walk(plan,function(node)
-    if retainedTypes[node.type] then return true end
-    if node.type=="Button" and rowFor("ExtendedTargetWnd",node) then return true end
-    return (node.type=="VerticalLayoutBox" or node.type=="HorizontalLayoutBox")
-      and (node.fields or EMPTY).Style_Dividers==false
-  end)
-  retainedGraphs[plan]=validated
-  return validated
-end
-
-local observableCalls={windows={Text=true,ChildColor=true,ChildUnder=true,ChildArt=true,
-    ChildGauge=true,ChildShown=true,ChildState=true},character={Label=true,Gauge=true}}
-local function watchCall(record,module,member,fn,...)
-  if module=="assets" and (member=="InterfaceImage" or member=="Image") then return fn(...) end
-  if not (observableCalls[module] and observableCalls[module][member]) or select("#",...)>3 then
-    record.bad=true
-    return fn(...)
-  end
-  local args=table.pack(...)
-  local key=module.."\0"..member.."\0"..args.n
-  for i=1,args.n do
-    local arg,kind=args[i],type(args[i])
-    if (kind=="string" and arg:find("\0",1,true))
-      or (kind~="string" and kind~="number" and kind~="boolean" and kind~="nil") then
-      record.bad=true
-      return fn(...)
-    end
-    key=key.."\0"..kind..":"..tostring(arg)
-  end
-  local result=table.pack(fn(...))
-  if result.n>6 then record.bad=true end
-  for i=1,result.n do
-    local kind=type(result[i])
-    if kind=="userdata" and module=="windows" and member=="ChildArt" and i==1 then
-      record.extraTextures[result[i]]=true
-    elseif kind~="boolean" and kind~="string" and kind~="number" and kind~="nil" then record.bad=true end
-  end
-  local previous=record.seen[key]
-  if previous then
-    for i=1,6 do if previous.result[i]~=result[i] then record.bad=true end end
-  elseif #record.calls<384 then
-    record.methods[module.."\0"..member]={module,member,fn}
-    local entry={fn=fn,args=args,result=result}
-    record.seen[key]=entry
-    record.calls[#record.calls+1]=entry
-  else
-    record.bad=true
-  end
-  return table.unpack(result,1,result.n)
-end
-
-local function sameValues(expected,a,b,c,d,e,f)
-  return expected[1]==a and expected[2]==b and expected[3]==c
-    and expected[4]==d and expected[5]==e and expected[6]==f
-end
-
-local function validRetained(record,plan,client,font)
-  if record.plan~=plan or record.x~=client.x or record.y~=client.y or record.w~=client.w
-    or record.h~=client.h or record.s~=client.s or record.font~=font then return false end
-  for _,method in pairs(record.methods)do
-    local group=API[method[1]]
-    if not group or group[method[2]]~=method[3] then return false end
-  end
-  for name,expected in pairs(record.shown)do
-    local actual=childShown("ExtendedTargetWnd",name)
-    if expected~=(actual==nil and unconstrained or actual) then return false end
-  end
-  for kind,expected in pairs(record.gauges)do
-    if not sameValues(expected,gaugeInfo("ExtendedTargetWnd",kind))then return false end
-  end
-  for _,entry in ipairs(record.calls)do
-    local args=entry.args
-    if not sameValues(entry.result,entry.fn(table.unpack(args,1,args.n))) then return false end
-  end
-  return true
-end
-
-local function probeRetainedArt(record,R,instance)
-  if not R.ProbeArtwork(instance,record.artwork) then return false end
-  for texture in pairs(record.extraTextures)do ui.DrawImage(texture,0,0,0,0) end
-  return true
-end
-
-local function tryRetained(replay,record,R,instance)
-  if not replay.begin(record.token) then return false end
-  -- Normal Lua image submission is the client’s texture validation gate.
-  -- These empty-clip probes never reach the backend as draw calls.
-  ui.PushClipRect(0,0,0,0,true)
-  local ok,ready=pcall(probeRetainedArt,record,R,instance)
-  ui.PopClipRect()
-  if not ok or not ready then replay.replay(0);return false end
-  return replay.replay(record.token)==true
-end
-
-local function drawRetainedExtended(plan,instance,client,R)
-  local reads=drawReads
-  local s=reads.extendedState
-  if reads.extendedInteractive~=false
-    or not R.CaptureArtwork or not R.EndArtworkCapture
-    or not R.ProbeArtwork or not R.Bindings or not R.Bindings.WatchCalls then
-    return R.Draw("ExtendedTargetWnd",plan,instance,client,M)
-  end
-  local native=findNativeReplay(s.drawFrame)
-  if not native or s.retainedRetry and s.drawFrame<s.retainedRetry or not retainedGraph(plan) then
-    return R.Draw("ExtendedTargetWnd",plan,instance,client,M)
-  end
-  local record=s.retainedBody
-  local font=call("settings","Option","font_face")
-  if record and validRetained(record,plan,client,font) then
-    if tryRetained(native,record,R,instance) then
-      s.retainedHits=(s.retainedHits or 0)+1
-      record.hits=record.hits+1
-      if record.hits==4 then s.retainedCooldown=nil end
-      return true
-    end
-    -- Unload, atlas replacement, or a changed clip invalidates the snapshot.
-    s.retainedRejects=(s.retainedRejects or 0)+1
-  elseif record then
-    s.retainedReadChanges=(s.retainedReadChanges or 0)+1
-  end
-  s.retainedBody=nil
-  if record and record.hits<4 then
-    -- Capturing costs more than a normal draw. Avoid repeating it during
-    -- combat if health or occupancy keeps changing before it pays for itself.
-    local cooldown=math.min(64,(s.retainedCooldown or 2)*2)
-    s.retainedCooldown=cooldown
-    s.retainedRetry=s.drawFrame+cooldown
-    return R.Draw("ExtendedTargetWnd",plan,instance,client,M)
-  end
-  if native.capture()~=true then
-    nativeReplay=nil
-    return R.Draw("ExtendedTargetWnd",plan,instance,client,M)
-  end
-  record={plan=plan,x=client.x,y=client.y,w=client.w,h=client.h,s=client.s,font=font,
-    calls={},methods={},seen={},shown={},gauges={},extraTextures={},hits=0}
-  local function observer(...)return watchCall(record,...)end
-  local prior=R.Bindings.WatchCalls(observer)
-  local previous=retainedCallObserver
-  local artwork=R.CaptureArtwork()
-  retainedCallObserver=observer
-  reads.retainWatch=record
-  local ok,drawn,why=pcall(R.Draw,"ExtendedTargetWnd",plan,instance,client,M)
-  reads.retainWatch=nil
-  retainedCallObserver=previous
-  R.Bindings.WatchCalls(prior)
-  R.EndArtworkCapture(artwork)
-  local token=native.finish()
-  if not ok then error(drawn,0) end
-  if drawn and type(token)=="number" and not record.bad and not artwork.bad then
-    for kind,live in pairs(record.gauges)do record.gauges[kind]=table.pack(table.unpack(live,1,6)) end
-    record.token,record.artwork,record.seen=token,artwork,nil
-    s.retainedBody=record
-    s.retainedCaptures=(s.retainedCaptures or 0)+1
-  else
-    s.retainedRetry=s.drawFrame+90
-  end
-  return drawn,why
-end
-
 local function paintPrepared(screen,plan,instance,client,R)
   plan=passiveExtendedPlan(screen,plan,instance,R)
   setBuffGeometry(screen,plan,instance,client,R)
-  if screen=="ExtendedTargetWnd" then return drawRetainedExtended(plan,instance,client,R) end
   if not buffSlots[screen] then return R.Draw(screen,plan,instance,client,M)end
   local s=state(instance,screen)
   local reads=drawReads
@@ -1974,7 +1846,7 @@ local function drawPrepared(screen,plan,instance,client,R)
   local reads=readPool[index]
   if reads then readPool[index]=nil
   else reads={shown={},enabled={},buffs={},gauges={},buffVisible={},results={},resultCount=0,
-    childGauges={},groupMembers={},groupPaintBox={},gaugeView={},gaugeTint={0,0,0,1},
+    childGauges={},groupMembers={},groupPaintBox={},gaugeView={},gaugeTint={0,0,0,1},extendedCaption={},
     buffPaint={skipDecal=true,caption="",tint={1,1,1,1}},buffOverlayBox={},buffCounterTint={1,1,1,1}}end
   reads.screen,reads.previous=screen,drawReads
   if screen=="ExtendedTargetWnd"then

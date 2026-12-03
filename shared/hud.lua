@@ -7,6 +7,7 @@ if base._skinContext == context then return base end
 base._skinContext = context
 local API, R, instance = hs.UI, context.renderer, context.instance
 instance.hud=base
+local EMPTY={}
 local function presentationPath(screen,path,reason)
   if not screen or context.paths[screen]==path then return end
   context.paths[screen]=path
@@ -42,14 +43,23 @@ do
   local ok,result=pcall(dofile,"lib/pack_model_presenters.lua")
   if ok then models=result end
 end
+local managedScopes,managedDepth={},0
 local function finishManaged(previous,ok,...)
   context.managedChrome=previous
+  managedDepth=managedDepth-1
   if not ok then error((...),0) end
   return ...
 end
 local function managed(fn,...)
   local previous=context.managedChrome
-  context.managedChrome={pending=true}
+  managedDepth=managedDepth+1
+  local scopeState=managedScopes[managedDepth]
+  if not scopeState then
+    scopeState={}
+    managedScopes[managedDepth]=scopeState
+  end
+  scopeState.pending=true
+  context.managedChrome=scopeState
   local scope=_G.hailstone_skin_managed_begin
   if type(scope)=="function" then return finishManaged(previous,pcall(scope,fn,...)) end
   return finishManaged(previous,pcall(fn,...))
@@ -67,6 +77,88 @@ local function preserve(screen)
   return not screen or enhanced[screen] or screen:match("^Chat%d+$")
     or screen:match("^ItemDisplayWindow#")
 end
+
+local function fit(w,h,s)
+  local io=ui.GetIO()
+  local W,H=tonumber(io.width),tonumber(io.height)
+  local ratio=1
+  if W and W>0 then ratio=math.min(ratio,math.max(1,W-12*s)/(math.max(1,w)*s)) end
+  if H and H>0 then ratio=math.min(ratio,math.max(1,H-12*s)/(math.max(1,h)*s)) end
+  return math.max(1/s,w*ratio),math.max(1/s,h*ratio),ratio
+end
+
+-- Presenters and the renderer consume these rectangles during the draw.
+-- Nested windows borrow a separate slot. The inherited HUD options are kept
+-- independent because the base retains them for its movement/resize state.
+local drawScratch,drawDepth={},0
+local function drawSource(scratch,screen,title,appearance,presenter,options,opts,layout,current,fields,
+    designW,designH,x,y,w,h,sourceScale)
+  local outer=scratch.outer
+  outer.x,outer.y,outer.w,outer.h,outer.s=x,y,w,h,sourceScale
+  local insets=R.ChromeInsets(appearance,instance,sourceScale)
+  local close=insets.close
+  local hovered,pressed,clicked=false,false,false
+  if close then
+    local cx,cy=x+w-close.right-close.width,y+close.top
+    clicked=base.T.Hit("##source-close",cx,cy,cx+close.width,cy+close.height)
+    hovered,pressed=ui.IsItemHovered(),ui.IsItemActive()
+  end
+  local chrome=scratch.chrome
+  chrome.closeHovered,chrome.closePressed=hovered,pressed
+  ui.PushClipRect(x,y,x+w,y+h,false)
+  local chromeOk,chromeError=pcall(R.WindowChrome,appearance,title,outer,instance,chrome)
+  ui.PopClipRect()
+  if not chromeOk then error(chromeError,0) end
+  if clicked then
+    if options.onClose then options.onClose() else API.windows.Show(screen,false) end
+    current(true)
+    return -- close may destroy or reassign the model before its body runs
+  end
+  if not current() or opts.rolled then return end
+  local client=scratch.client
+  client.x,client.y,client.s=x+insets.left,y+insets.top,sourceScale
+  client.w=math.max(1,w-insets.left-insets.right)
+  client.h=math.max(1,h-insets.top-insets.bottom)
+  local scrollX,scrollY=fields.Style_HScroll==true,fields.Style_VScroll==true
+  local child=false
+  local ownsScroll=presenter.OwnsScroll and presenter.OwnsScroll(screen,appearance,instance)==true
+  if (scrollX or scrollY) and not ownsScroll then
+    local virtualW=math.max(client.w,designW*sourceScale-insets.left-insets.right)
+    local virtualH=math.max(client.h,designH*sourceScale-insets.top-insets.bottom)
+    if presenter.ContentSize then
+      local cw,ch=presenter.ContentSize(screen,appearance,instance,R)
+      virtualW=math.max(virtualW,(cw or 0)*sourceScale)
+      virtualH=math.max(virtualH,(ch or 0)*sourceScale)
+    end
+    ui.SetCursorScreenPos(client.x,client.y)
+    child=true
+    local visible=ui.BeginChild("##source-client",client.w,client.h,false,
+      scrollX and ui.WindowFlags.HorizontalScrollbar or 0)
+    client.x,client.y=ui.GetCursorScreenPos()
+    if scrollX then client.w=virtualW end
+    if scrollY then client.h=virtualH end
+    if not visible then ui.EndChild();return end
+  end
+  local ok,drawn,reason,closed=pcall(presenter.Draw,screen,appearance,instance,client,R,layout)
+  if child then
+    ui.SetCursorScreenPos(client.x,client.y);ui.Dummy(client.w,client.h)
+    ui.EndChild()
+  end
+  if not ok then
+    instance.messages=instance.messages or {}
+    instance.messages["presenter:"..screen]=tostring(drawn)
+    error(drawn,0)
+  end
+  if not current(closed==true) then return end
+  if drawn==false then
+    local message="Source presenter failed for "..tostring(screen)..": "..tostring(reason or "no reason returned")
+    instance.messages=instance.messages or {}
+    instance.messages["presenter:"..screen]=message
+    error(message,0)
+  end
+  if instance.messages then instance.messages["presenter:"..screen]=nil end
+end
+
 local function bridge(original, kind)
   return function(screen, title, options, body)
     options = options or {}
@@ -108,17 +200,9 @@ local function bridge(original, kind)
       local opts={};for key,value in pairs(options) do opts[key]=value end
       local layout=presenter==source and {} or nil
       local originalSize=options.size or function() return appearance.rect.w,appearance.rect.h end
-      local fields=appearance.fields or {}
+      local fields=appearance.fields or EMPTY
       local designW,designH,sourceFit=appearance.rect.w,appearance.rect.h,1
       local initialInsets=R.ChromeInsets(appearance,instance,1)
-      local function fit(w,h,s)
-        local io=ui.GetIO()
-        local W,H=tonumber(io.width),tonumber(io.height)
-        local ratio=1
-        if W and W>0 then ratio=math.min(ratio,math.max(1,W-12*s)/(math.max(1,w)*s)) end
-        if H and H>0 then ratio=math.min(ratio,math.max(1,H-12*s)/(math.max(1,h)*s)) end
-        return math.max(1/s,w*ratio),math.max(1/s,h*ratio),ratio
-      end
       opts.size=function(s)
         -- Some bases can limit preparation to their own body. Client tools
         -- still calls the original size before drawing that body.
@@ -130,7 +214,7 @@ local function bridge(original, kind)
         return w,h
       end
       opts.fit=false -- the selected source's outer rectangle is its initial size
-      opts.grow=function(w,h,s) return fit(w,h,s) end -- fit saved sizes without rewriting them
+      opts.grow=fit -- fit saved sizes without rewriting them
       if presenter.Resize and opts.onResize then
         opts.onResize=function(w,h) return presenter.Resize(screen,appearance,instance,R,w/sourceFit,h/sourceFit) end
       end
@@ -154,7 +238,8 @@ local function bridge(original, kind)
       end
       presentationPath(screen,"source")
       local retired=false
-      local function current()
+      local function current(closed)
+        if closed then retired=true end
         if hostShown==true and API.windows.Shown(screen)==false then retired=true end
         if retired and screen then R.TrackWindow(screen,false,instance) end
         return not retired
@@ -166,70 +251,15 @@ local function bridge(original, kind)
         local sourceScale=s*sourceFit
         local io=ui.GetIO()
         ui.SetWindowFontScale(sourceScale/(io.uiScale or 1))
-        local success,failure=pcall(function()
-        local outer={x=x,y=y,w=w,h=h,s=sourceScale}
-        local insets=R.ChromeInsets(appearance,instance,sourceScale)
-        local close=insets.close
-        local hovered,pressed,clicked=false,false,false
-        if close then
-          local cx,cy=x+w-close.right-close.width,y+close.top
-          clicked=base.T.Hit("##source-close",cx,cy,cx+close.width,cy+close.height)
-          hovered,pressed=ui.IsItemHovered(),ui.IsItemActive()
+        drawDepth=drawDepth+1
+        local scratch=drawScratch[drawDepth]
+        if not scratch then
+          scratch={outer={},client={},chrome={}}
+          drawScratch[drawDepth]=scratch
         end
-        ui.PushClipRect(x,y,x+w,y+h,false)
-        local chromeOk,chromeError=pcall(R.WindowChrome,appearance,title,outer,instance,{closeHovered=hovered,closePressed=pressed})
-        ui.PopClipRect()
-        if not chromeOk then error(chromeError,0) end
-        if clicked then
-          if options.onClose then options.onClose() else API.windows.Show(screen,false) end
-          retired=true
-          current()
-          return -- close may destroy or reassign the model before its body runs
-        end
-        if not current() then return end
-        if not opts.rolled then
-          local client={x=x+insets.left,y=y+insets.top,w=math.max(1,w-insets.left-insets.right),
-            h=math.max(1,h-insets.top-insets.bottom),s=sourceScale}
-          local scrollX,scrollY=fields.Style_HScroll==true,fields.Style_VScroll==true
-          local child=false
-          local ownsScroll=presenter.OwnsScroll and presenter.OwnsScroll(screen,appearance,instance)==true
-          if (scrollX or scrollY) and not ownsScroll then
-            local virtualW=math.max(client.w,designW*sourceScale-insets.left-insets.right)
-            local virtualH=math.max(client.h,designH*sourceScale-insets.top-insets.bottom)
-            if presenter.ContentSize then
-              local cw,ch=presenter.ContentSize(screen,appearance,instance,R)
-              virtualW=math.max(virtualW,(cw or 0)*sourceScale)
-              virtualH=math.max(virtualH,(ch or 0)*sourceScale)
-            end
-            ui.SetCursorScreenPos(client.x,client.y)
-            child=true
-            local visible=ui.BeginChild("##source-client",client.w,client.h,false,
-              scrollX and ui.WindowFlags.HorizontalScrollbar or 0)
-            local cx,cy=ui.GetCursorScreenPos()
-            client={x=cx,y=cy,w=scrollX and virtualW or client.w,h=scrollY and virtualH or client.h,s=sourceScale}
-            if not visible then ui.EndChild();return end
-          end
-          local ok,drawn,reason,closed=pcall(presenter.Draw,screen,appearance,instance,client,R,layout)
-          if child then
-            ui.SetCursorScreenPos(client.x,client.y);ui.Dummy(client.w,client.h)
-            ui.EndChild()
-          end
-          if not ok then
-            instance.messages=instance.messages or {}
-            instance.messages["presenter:"..screen]=tostring(drawn)
-            error(drawn,0)
-          end
-          if closed==true then retired=true end
-          if not current() then return end
-          if drawn==false then
-            local message="Source presenter failed for "..tostring(screen)..": "..tostring(reason or "no reason returned")
-            instance.messages=instance.messages or {}
-            instance.messages["presenter:"..screen]=message
-            error(message,0)
-          end
-          if instance.messages then instance.messages["presenter:"..screen]=nil end
-        end
-        end)
+        local success,failure=pcall(drawSource,scratch,screen,title,appearance,presenter,options,opts,layout,current,fields,
+          designW,designH,x,y,w,h,sourceScale)
+        drawDepth=drawDepth-1
         -- Chrome, glyphs and source hit rectangles share one effective scale.
         -- The separate Client tools body keeps its inherited font/geometry scale.
         ui.SetWindowFontScale(s/(io.uiScale or 1))
@@ -241,13 +271,13 @@ local function bridge(original, kind)
       return finishSource(previous,pcall(managed,nativeWindow,screen,title,opts,authored))
     end
     local opts = options
-    if plan and (plan.rect or {}).w and (plan.rect or {}).h then
+    if plan and plan.rect and plan.rect.w and plan.rect.h then
       opts = {}; for key,value in pairs(options) do opts[key]=value end
       opts.size = function() return math.max(32,plan.rect.w), math.max(24,plan.rect.h) end
       if opts.resizable then opts.resizable={math.min(plan.rect.w,opts.resizable[1]),math.min(plan.rect.h,opts.resizable[2])} end
     end
     presentationPath(screen or title,plan and "source" or "adapted",why)
-    local art = appearance and appearance.art or {}
+    local art = appearance and appearance.art or EMPTY
     local selected = art.drawTemplate
     if not selected or selected=="" then selected=art.template end
     if selected=="" then selected=nil end

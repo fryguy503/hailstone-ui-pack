@@ -1344,37 +1344,52 @@ do
   end
   dofile=originalDofile
 end
--- Safe passive layouts use the native renderer regardless of profile name.
--- A changed gauge or interactive frame still runs the source presenter.
+-- Sizing reuses fixed authored anchors until a live coverage alias changes.
 do
   reset()
-  local captures,replays,draws=0,0,0
-  local currentWatch
-  local plugin={
-    Version=function()return 2 end,
-    BeginCapture=function()captures=captures+1;return true end,
-    EndCapture=function()return captures end,
-    BeginReplay=function(token)check(token>0);return true end,
-    EndReplay=function(token)check(token>0);replays=replays+1;return true end,
-  }
-  hs.UI.plugins={Get=function(key)equal(key,"plugin:ui-pack-native");return plugin end}
+  for row=0,19 do S.shown["ETW_Gauge"..row]=row==0 end
+  S.shown.LegacyHealth=true
+  local p=plan({},100,50);p._packColorsNormalized=true
+  local health=node("Gauge","LegacyHealth",4,6,80,20,42)
+  p.children={health}
+  local geometry,retained=0,0
   local renderer={}
   for key,value in pairs(R)do renderer[key]=value end
-  renderer.Bindings={WatchCalls=function(observer)
-    local previous=currentWatch
-    currentWatch=observer
-    return previous
-  end}
-  renderer.CaptureArtwork=function()return {}end
-  renderer.EndArtworkCapture=function()end
-  renderer.ProbeArtwork=function()return true end
+  renderer.Geometry=function(n)
+    geometry=geometry+1
+    return n.rect
+  end
+  renderer.RetainLayout=function()retained=retained+1 end
+  local inst=instance()
+  local function draw()
+    S.frame=S.frame+1
+    check(M.Draw("ExtendedTargetWnd",p,inst,box,renderer))
+  end
+  draw();equal(S.drawn,p);equal(geometry,1)
+  draw();equal(S.drawn,p);equal(geometry,1)
+  S.shown.LegacyHealth=false
+  draw();local supplemental=S.drawn
+  equal(supplemental.children[2].name,"ETW_Gauge0")
+  S.shown.LegacyHealth=true
+  draw();equal(S.drawn,p)
+  S.shown.LegacyHealth=false
+  draw();equal(S.drawn,supplemental,"returning to a known geometry reuses its scoped plan")
+  equal(retained,1,"the source renderer prepares a supplemental shape once")
+end
+-- The portable renderer keeps source artwork, gauge updates and row input
+-- working with the companion absent or installed.
+do
+  reset()
+  local draws=0
+  local previousPlugins=hs.UI.plugins
+  hs.UI.plugins={Get=function()error("status rendering must not query a plugin")end}
+  local renderer={}
+  for key,value in pairs(R)do renderer[key]=value end
   renderer.PaintGauge=function(_,_,_,_,value)S.latestHealth=value.fraction end
   renderer.Draw=function(screen,p,inst,at)
     draws=draws+1
     for _,n in ipairs(p.children)do
-      if M.Shown(screen,n)~=false then
-        check(M.DrawControl(screen,n,at,inst,renderer))
-      end
+      if M.Shown(screen,n)~=false then check(M.DrawControl(screen,n,at,inst,renderer))end
     end
     return true
   end
@@ -1383,36 +1398,28 @@ do
   p._packColorsNormalized,health._packColorsNormalized=true,true
   p.children={health}
   for row=0,19 do S.shown["ETW_Gauge"..row]=row==0 end
-  S.windowHovered=false
   for _,profile in ipairs{"default","Graphite-stock"}do
     local inst=instance()
     inst.profile={id=profile}
     S.gauges={[42]={.35,"Target",350}}
-    local previousCaptures,previousReplays,previousDraws=captures,replays,draws
+    S.windowHovered=false;S.click=false
+    local frameDraws=draws
     local function draw()
       S.frame=S.frame+1
       check(M.Draw("ExtendedTargetWnd",p,inst,box,renderer))
     end
-    draw()
-    equal(captures,previousCaptures+1)
-    equal(draws,previousDraws+1)
+    draw();draw()
+    equal(draws,frameDraws+2)
     equal(S.latestHealth,.35)
-    equal(currentWatch,nil,"capture restored the binding scope")
-    draw()
-    equal(replays,previousReplays+1)
-    equal(draws,previousDraws+1,"replay avoids the original draw")
     S.windowHovered=true;S.click=true
     draw()
-    equal(replays,previousReplays+1)
     equal(events("click")[#events("click")][3],"ETW_Gauge0")
     S.windowHovered=false;S.click=false
     S.gauges[42]={.74,"Target",740}
     draw()
-    equal(replays,previousReplays+1)
-    equal(S.latestHealth,.74,"a changed gauge paints fresh values")
-    S.frame=S.frame+64
+    equal(S.latestHealth,.74,"a changed gauge paints fresh values on the current frame")
   end
-  hs.UI.plugins=nil
+  hs.UI.plugins=previousPlugins
 end
 equal(S.fonts or 0,0,"font stack")
 print("source status presenters: "..total.." assertions passed")

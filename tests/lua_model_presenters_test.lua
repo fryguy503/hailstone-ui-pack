@@ -364,7 +364,8 @@ end
 -- The actual shared HUD closes before its source body, keeps scopes balanced,
 -- skips tools after retirement, and retains actionable renderer diagnostics.
 do
-  local saved={draw=R.Draw,insets=R.ChromeInsets,track=R.TrackWindow,shown=hs.UI.windows.Shown,
+  local saved={draw=R.Draw,presenterDraw=M.Draw,insets=R.ChromeInsets,chrome=R.WindowChrome,
+    track=R.TrackWindow,shown=hs.UI.windows.Shown,
     hit=base.T.Hit,tools=modules["lib/pack_source_presenters.lua"].Tools,resolve=R.Resolve,ownsScroll=M.OwnsScroll}
   local shown,closeHit,ownsScroll=true,false,false
   local scroll=container.fields.Style_VScroll
@@ -426,11 +427,56 @@ do
   shown=false;R.Resolve=function()return sourcePlan end
   H.Dialog("SkillsWindow","Custom dialog",{shown=true,size=function()return 300,220 end},function()end)
   eq(tools,5);balanced()
+
+  -- Consecutive windows reuse source-draw rectangles without sharing live
+  -- geometry with a nested callback. An error in that callback frees its slot.
+  shown=true;ownsScroll=true
+  R.Resolve=function(screen)return screen=="Bag1" and container or sourcePlan end
+  R.ChromeInsets=function(plan)
+    if plan==container then
+      return {left=3,right=3,top=20,bottom=4,titleHeight=20,close={right=3,top=2,width=12,height=12}}
+    end
+    return {left=9,right=1,top=11,bottom=2,titleHeight=11}
+  end
+  local outerBox,outerOpts,outerClient,innerClient
+  R.WindowChrome=function(plan,_,box,_,opts)
+    if plan==container then
+      eq(outerBox or box,box);eq(outerOpts or opts,opts)
+      outerBox,outerOpts=box,opts
+      eq(opts.closeHovered,true)
+    else
+      check(box~=outerBox);check(opts~=outerOpts);eq(opts.closeHovered,false)
+    end
+  end
+  local nestedOpts={size=function()return 300,220 end}
+  local function nested()
+    H.Dialog("SkillsWindow","Nested skills",nestedOpts,function()end)
+  end
+  local failNested=true
+  M.Draw=function(screen,_,_,client)
+    if screen=="SkillsWindow"then
+      check(client~=outerClient);eq(innerClient or client,client);innerClient=client
+      eq(client.x,9);eq(client.y,11)
+      if failNested then error("nested source failure",0) end
+    else
+      eq(outerClient or client,client);outerClient=client
+      local w,h,outerW=client.w,client.h,outerBox.w
+      local nestedOK,nestedError=pcall(nested)
+      eq(nestedOK,not failNested)
+      if failNested then eq(nestedError,"nested source failure") end
+      eq(client.x,3);eq(client.y,20);eq(client.w,w);eq(client.h,h)
+      eq(outerBox.w,outerW);eq(outerOpts.closeHovered,true)
+    end
+    return true
+  end
+  window();balanced()
+  failNested=false
+  window();balanced()
   container.fields.Style_VScroll=scroll
-  R.Draw,R.ChromeInsets,R.TrackWindow=saved.draw,saved.insets,saved.track
+  R.Draw,R.ChromeInsets,R.WindowChrome,R.TrackWindow=saved.draw,saved.insets,saved.chrome,saved.track
   hs.UI.windows.Shown,base.T.Hit=saved.shown,saved.hit
   modules["lib/pack_source_presenters.lua"].Tools,R.Resolve=saved.tools,saved.resolve
-  M.OwnsScroll=saved.ownsScroll
+  M.Draw,M.OwnsScroll=saved.presenterDraw,saved.ownsScroll
 end
 -- A vertical source Trade layout can require more client height than its old
 -- root size after frame insets. Retain one column and scroll narrow saves.

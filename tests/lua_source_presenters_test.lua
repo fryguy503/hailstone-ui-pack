@@ -400,6 +400,21 @@ eq(settings["hud.pos.GroupWindow"],"900,200")
 positions.GroupWindow={x=900,y=200,w=145,h=260};noOverlap(positions)
 settings["hud.pos.GroupWindow"]=nil
 
+-- Symmetric candidates keep the first position from the obstacle, so clamped
+-- duplicates cannot move a frame to the opposite side of a saved neighbor.
+locations.PlayerWindow={x=40,y=0};locations.TargetWindow={x=40,y=0}
+local twoFrames={PlayerWindow={w=20,h=20},TargetWindow={w=20,h=20}}
+settings["hud.pos.PlayerWindow"]="40,0"
+positions=layout.Solve(100,20,1,twoFrames)
+eq(positions.TargetWindow.x,66);eq(positions.TargetWindow.y,0)
+eq(positions.PlayerWindow.x,40);eq(settings["hud.pos.PlayerWindow"],"40,0")
+-- If every candidate overlaps, use the least covered position.
+locations.TargetWindow.x=0;settings["hud.pos.PlayerWindow"]="0,0"
+positions=layout.Solve(25,20,1,twoFrames)
+eq(positions.TargetWindow.x,5);eq(positions.TargetWindow.y,0)
+eq(settings["hud.pos.PlayerWindow"],"0,0")
+settings["hud.pos.PlayerWindow"]=nil
+
 -- Source hotbar settings reshape the actual authored grid. A vertical source
 -- does not become the inherited 12-column layout merely by opening the window.
 local hot={type="Screen",rect={w=54,h=500},fields={},children={

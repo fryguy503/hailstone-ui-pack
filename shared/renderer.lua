@@ -17,7 +17,7 @@ local supported = {Screen=true, Page=true, TabBox=true, Label=true, StaticText=t
 -- Placement entries are private to a traversal. A synchronous presenter may
 -- borrow its draw rectangles. General draws and visitors still own theirs.
 local placementPool,activePlacements={},{}
-local activeFrame,paintFilter,borrowDrawRects,artworkCapture
+local activeFrame,paintFilter,borrowDrawRects
 local drawClipDepth=0
 local function borrowPlacements()
   local depth=#activePlacements+1
@@ -165,7 +165,7 @@ function R.New(profile)
   local key = tostring(profile.id or profile.source or profile) .. "\n" .. tostring(profile.index)
     .. "\n" .. tostring(profile.revision or profile.generation or "")
   if instances[key] then return instances[key] end
-  local instance = {profile=profile, messages={}, folded={}, plans={}, textures={}, controls={}, preflight={},buckets={},baseBuckets={},
+  local instance = {profile=profile, messages={}, folded={}, plans={}, textures={}, spriteFrames={}, controls={}, preflight={},buckets={},baseBuckets={},
     chromeMetrics=setmetatable({},{__mode="k"}),mergedTemplates={}}
   instance.dataRoot=type(profile.index)=="string" and profile.index:match("^(lib/layouts)/") or "lib/compiled"
   local index, why = load(instance, profile.index or "lib/compiled/index.lua")
@@ -336,55 +336,14 @@ local sharedImages={
   ["uifiles/qqcustom-stock/cs_buttons.bmp"]={path="uifiles/qqui-stock/CS_Buttons.bmp",w=256,h=256},
   ["uifiles/qqui-stock/buff_background.tga"]={path="uifiles/DuxaUI-stock/Buff_Background.tga",w=64,h=128},
 }
-function R.CaptureArtwork()
-  local capture={images={},seen={},bad=false,parent=artworkCapture}
-  artworkCapture=capture
-  return capture
-end
-function R.EndArtworkCapture(capture)
-  if type(capture)~="table" or capture.closed then return capture end
-  local current=artworkCapture
-  while current and current~=capture do current=current.parent end
-  if not current then capture.bad=true;return capture end
-  -- An interrupted nested capture must not leave a stale recording scope.
-  while artworkCapture~=capture do
-    local nested=artworkCapture
-    artworkCapture=nested.parent
-    nested.parent,nested.closed,nested.bad=nil,true,true
-    capture.bad=true
-  end
-  artworkCapture=capture.parent
-  capture.parent,capture.closed=nil,true
-  return capture
-end
-local function recordArtwork(instance,name,texture,w,h)
-  local capture=artworkCapture
-  if not capture then return end
-  if not texture or type(w)~="number" or type(h)~="number" or w<=0 or h<=0
-      or w~=w or h~=h or w==math.huge or h==math.huge then capture.bad=true;return end
-  if capture.instance and capture.instance~=instance then capture.bad=true;return end
-  capture.instance=instance
-  local saved=capture.seen[name]
-  if saved then
-    if not rawequal(saved.texture,texture) or saved.w~=w or saved.h~=h then capture.bad=true end
-  elseif #capture.images>=16 then capture.bad=true
-  else
-    saved={name=name,texture=texture,w=w,h=h}
-    capture.seen[name]=saved
-    capture.images[#capture.images+1]=saved
-  end
-end
-local function image(instance, name, clock, fresh)
+local function image(instance, name, clock)
   local entry = find(instance,"images",name)
   if not entry or not (entry.path or entry.interface_path) then
-    if fresh then instance.spriteFrames=nil end
-    if artworkCapture then artworkCapture.bad=true end
     emit(instance,"image:"..tostring(name),"Missing compiled image reference: "..tostring(name)); return nil
   end
   local cacheKey=entry.interface_path or entry.path
   local cached=instance.textures[cacheKey]
-  if cached and cached.frame==clock and not fresh then
-    if artworkCapture then recordArtwork(instance,name,cached.texture,cached.w,cached.h)end
+  if cached and cached.frame==clock then
     return cached.texture,cached.w,cached.h
   end
   local texture,w,h
@@ -399,30 +358,10 @@ local function image(instance, name, clock, fresh)
         .."; using compatible shared artwork: "..shared.path)
     end
   end
-  if fresh and cached and (not rawequal(cached.texture,texture) or cached.w~=w or cached.h~=h)then
-    instance.spriteFrames=nil -- a failed replay must not leave same-frame sprites using the retired atlas
-  end
   if not cached then cached={};instance.textures[cacheKey]=cached end
   cached.frame,cached.texture,cached.w,cached.h=clock,texture,w,h
-  if artworkCapture then recordArtwork(instance,name,texture,w,h)end
   if not texture then emit(instance,"image:"..name,"Missing artwork: "..tostring(entry.path or entry.interface_path)); return nil end
   return texture,w,h
-end
-
-function R.ProbeArtwork(instance,capture)
-  if type(capture)~="table" or capture.bad or type(capture.images)~="table"
-      or #capture.images>16 or capture.instance and capture.instance~=instance then return false end
-  local clock=ui.GetFrameCount()
-  for _,saved in ipairs(capture.images)do
-    -- Reacquire even in the capture frame: a host texture may have retired
-    -- since its prior lookup. Tokens stay opaque and are never converted.
-    local texture,w,h=image(instance,saved.name,clock,true)
-    if not texture or not rawequal(texture,saved.texture) or w~=saved.w or h~=saved.h then return false end
-  end
-  for _,saved in ipairs(capture.images)do
-    ui.DrawImage(saved.texture,0,0,0,0,0,0,1,1,1,1,1,1)
-  end
-  return true
 end
 
 local function finite(value)
@@ -431,9 +370,6 @@ local function finite(value)
 end
 local function resolveAnimation(instance,name,at,clock)
   local animation=find(instance,"animations",name)
-  if artworkCapture and animation and truth(animation.cycle) and #(animation.frames or EMPTY)>1 then
-    artworkCapture.bad=true
-  end
   if animation and truth(animation.grid) then
     emit(instance,"grid:"..name,"Grid artwork requires a resolved host cell: "..name)
     return false -- ItemIcon/ChildArt/GemInfo provide actual cells; never paint a whole item atlas.
@@ -454,6 +390,25 @@ local function resolveAnimation(instance,name,at,clock)
   end
   return texture,u0,v0,u1,v1
 end
+local function packagedSprite(instance,name)
+  local sprite=instance.spriteFrames[name]
+  if not sprite then
+    sprite={name=name}
+    instance.spriteFrames[name]=sprite
+  end
+  return sprite
+end
+
+local function refreshSprite(instance,sprite,clock)
+  sprite.texture,sprite.u0,sprite.v0,sprite.u1,sprite.v1=resolveAnimation(instance,sprite.name,nil,clock)
+  sprite.clock=clock
+end
+
+local function drawTint(tint)
+  if tint~=WHITE and type(tint)=="table" then return components(tint) end
+  return 1,1,1,1
+end
+
 local function drawAnimation(instance, name, x, y, w, h, tint, at, fill, vertical, opacity)
   if type(name)~="string" or name=="" or w<=0 or h<=0 then return false end
   local clock=activeFrame or ui.GetFrameCount()
@@ -461,14 +416,8 @@ local function drawAnimation(instance, name, x, y, w, h, tint, at, fill, vertica
   if not at and instance.index.portable==1 then
     -- Packaged artwork resolves to one image cell per frame, even when it
     -- animates. Keep dimensions and UV lookups shared with sibling controls.
-    local sprites=instance.spriteFrames
-    if not sprites then sprites={};instance.spriteFrames=sprites end
-    local sprite=sprites[name]
-    if not sprite then sprite={};sprites[name]=sprite end
-    if sprite.clock~=clock or artworkCapture then
-      sprite.texture,sprite.u0,sprite.v0,sprite.u1,sprite.v1=resolveAnimation(instance,name,nil,clock)
-      sprite.clock=clock
-    end
+    local sprite=packagedSprite(instance,name)
+    if sprite.clock~=clock then refreshSprite(instance,sprite,clock) end
     texture,u0,v0,u1,v1=sprite.texture,sprite.u0,sprite.v0,sprite.u1,sprite.v1
   else texture,u0,v0,u1,v1=resolveAnimation(instance,name,at,clock) end
   if not texture then return false end
@@ -481,10 +430,8 @@ local function drawAnimation(instance, name, x, y, w, h, tint, at, fill, vertica
       u1=u0+(u1-u0)*fill
     end
   end
-  if tint~=WHITE and type(tint)=="table" then
-    local r,g,b,a=components(tint)
-    ui.DrawImage(texture,x,y,x+w,y+h,u0,v0,u1,v1,r,g,b,a*(opacity or 1))
-  else ui.DrawImage(texture,x,y,x+w,y+h,u0,v0,u1,v1,1,1,1,opacity or 1) end
+  local r,g,b,a=drawTint(tint)
+  ui.DrawImage(texture,x,y,x+w,y+h,u0,v0,u1,v1,r,g,b,a*(opacity or 1))
   return true
 end
 function R.Animation(instance, name, area, tint, at)
@@ -512,8 +459,7 @@ local function natural(instance,animation)
 end
 local function rect(x,y,w,h) return {x=x,y=y,w=math.max(0,w),h=math.max(0,h)} end
 
-local function framePieces(instance,f,box,scale,edgesOnly,piece)
-  local x,y,w,h=box.x,box.y,box.w,box.h
+local function framePieces(instance,f,x,y,w,h,scale,edgesOnly,piece)
   local function size(name) local a,b=natural(instance,name);return a*scale,b*scale end
   local tl,tr,bl,br=f.TopLeft,f.TopRight,f.BottomLeft,f.BottomRight
   local ol,ot=number(f.OverlapLeft)*scale,number(f.OverlapTop)*scale
@@ -561,12 +507,11 @@ local function framePieces(instance,f,box,scale,edgesOnly,piece)
   piece(f.RightTop,x+w-rtw,y+trh,rtw,rth)
   piece(f.RightBottom,x+w-rbw,y+h-brh-rbh,rbw,rbh)
 end
-local function frameInstructions(instance,reference,f,box,scale,edgesOnly,cacheInline)
-  -- Packaged templates, including inline window borders and titlebars, keep
-  -- static geometry. Ad hoc templates retain their live table semantics.
-  if instance.dataRoot~="lib/layouts" then return nil end
-  local key=type(reference)=="string" and reference
-    or cacheInline and instance.index.portable==1 and f
+local function frameInstructions(instance,reference,f,width,height,scale,edgesOnly,cacheInline)
+  -- Bundled frames can share geometry wherever a window of the same size is
+  -- placed. Ad hoc templates keep their live table semantics.
+  if instance.dataRoot~="lib/layouts" or instance.index.portable~=1 then return nil end
+  local key=type(reference)=="string" and reference or cacheInline and f
   if not key then return nil end
   local all=instance.frameInstructions
   if not all then all=setmetatable({},{__mode="k"});instance.frameInstructions=all end
@@ -574,175 +519,62 @@ local function frameInstructions(instance,reference,f,box,scale,edgesOnly,cacheI
   if not variants then variants={};all[key]=variants end
   edgesOnly=not not edgesOnly
   for _,entry in ipairs(variants) do
-    if entry.x==box.x and entry.y==box.y and entry.w==box.w and entry.h==box.h
-        and entry.scale==scale and entry.edges==edgesOnly then
+    if entry.w==width and entry.h==height and entry.scale==scale and entry.edges==edgesOnly then
       return entry.quads
     end
   end
   local quads={}
-  framePieces(instance,f,box,scale,edgesOnly,function(name,x,y,w,h)
+  framePieces(instance,f,0,0,width,height,scale,edgesOnly,function(name,x,y,w,h)
     if type(name)=="string" and name~="" and w>0 and h>0 then
-      quads[#quads+1]={name,x,y,w,h}
+      quads[#quads+1]={packagedSprite(instance,name),x,y,x+w,y+h}
     end
   end)
-  -- A continuously moving or resizing window must not grow the plan cache.
+  -- Bound the cache when a window is continuously resized.
   local nextSlot=variants.nextSlot or 1
-  variants[nextSlot]={x=box.x,y=box.y,w=box.w,h=box.h,scale=scale,edges=edgesOnly,quads=quads}
+  variants[nextSlot]={w=width,h=height,scale=scale,edges=edgesOnly,quads=quads}
   variants.nextSlot=nextSlot%16+1
   return quads
 end
-local compileImageQuads,drawImageQuads=rawget(ui,"CompileImageQuads"),rawget(ui,"DrawImageQuads")
-local function compileHostFrame(definitions)
-  return compileImageQuads(definitions) or false
-end
-local nativeFrame,nextNativeFrameProbe
-local function nativeFrameMethods(clock)
-  if nativeFrame then return nativeFrame end
-  if nextNativeFrameProbe and clock<nextNativeFrameProbe then return end
-  nextNativeFrameProbe=clock+60
-  local plugins=hs.UI.plugins
-  local plugin=plugins and plugins.Get and plugins.Get("plugin:ui-pack-native")
-  if not plugin or type(plugin.Version)~="function" or plugin.Version()~=2 then return end
-  local compile,begin,finish=plugin.CompileFrameQuads,plugin.BeginFrameQuads,plugin.EndFrameQuads
-  if type(compile)~="function" or type(begin)~="function" or type(finish)~="function" then return end
-  nativeFrame={compile=compile,begin=begin,finish=finish}
-  return nativeFrame
-end
-local function compileNativeFrame(definitions)
-  -- The public bridge exposes keyed tables through arg_field. This field
-  -- gives native code a length and selects that representation for the array.
-  definitions.count=#definitions
-  return nativeFrame.compile(definitions)
-end
 
-local function buildFrameBatch(instance,quads,clock,compile)
-  local definitions,textures,slots,sources={},{},{},{}
-  for _,q in ipairs(quads)do
-    local name,x,y,w,h=q[1],q[2],q[3],q[4],q[5]
-    local animation=find(instance,"animations",name)
-    if animation and (truth(animation.grid) or #(animation.frames or EMPTY)>1)then return false end
-    local part=frame(animation,0)
-    local imageName=part and part.image or name
-    local slot=slots[imageName]
-    if not slot then
-      local texture,aw,ah=image(instance,imageName,clock)
-      if not texture then return nil end
-      slot=#sources+1;slots[imageName]=slot
-      sources[slot]={imageName,aw,ah}
-    end
-    local texture,u0,v0,u1,v1=resolveAnimation(instance,name,0,clock)
-    if not texture then return nil end
-    local n=#definitions
-    definitions[n+1],definitions[n+2],definitions[n+3]=slot,x,y
-    definitions[n+4],definitions[n+5],definitions[n+6]=x+w,y+h,u0
-    definitions[n+7],definitions[n+8],definitions[n+9]=v0,u1,v1
-  end
-  local program=compile(definitions)
-  if program then return {program=program,sources=sources,textures=textures} end
-  return program
-end
-
-local function acquireFrameTextures(instance,batch,clock)
-  -- A retained frame has only sprite geometry. Acquire its atlas handles
-  -- again with the current host lease and recompile if the dimensions changed.
-  for i,source in ipairs(batch.sources)do
-    local texture,w,h=image(instance,source[1],clock)
-    if not texture or w~=source[2] or h~=source[3] then return false end
-    batch.textures[i]=texture
-  end
-  return true
-end
-
-local function paintFrameBatch(instance,quads,tint,clock)
-  local batch=quads.batch
-  if batch==nil then
-    batch=buildFrameBatch(instance,quads,clock,compileHostFrame)
-    quads.batch=batch
-  end
-  if not batch then return false end
-  if not acquireFrameTextures(instance,batch,clock) then quads.batch=nil;return false end
-  if tint~=WHITE and type(tint)=="table"then
-    return drawImageQuads(batch.program,batch.textures,components(tint))
-  end
-  return drawImageQuads(batch.program,batch.textures,1,1,1,1)
-end
-
-local function drawFrameProbes(textures)
-  for _,texture in ipairs(textures)do ui.DrawImage(texture,0,0,0,0) end
-end
-
-local function paintNativeFrameBatch(instance,quads,tint,clock)
-  local batch=quads.nativeBatch
-  if batch==false or (quads.nativeRetry and clock<quads.nativeRetry) then return false end
-  if not quads.firstDraw then quads.firstDraw=clock end
-  -- Avoid compiling throwaway programs during a window drag or resize.
-  if quads.firstDraw==clock then return false end
-  local native=nativeFrameMethods(clock)
-  if not native then return false end
-  if batch==nil then
-    batch=buildFrameBatch(instance,quads,clock,compileNativeFrame)
-    quads.nativeBatch=batch
-    if not batch then
-      if batch==nil then quads.nativeRetry=clock+30 end
-      return false
-    end
-  end
-  if not acquireFrameTextures(instance,batch,clock) then
-    quads.nativeBatch=nil
-    quads.nativeRetry=clock+8
-    return false
-  end
-  local ready=native.begin(batch.program)
-  if ready~=true then
-    quads.nativeBatch=nil
-    quads.nativeRetry=clock+30
-    if ready==nil then nativeFrame=nil end
-    return false
-  end
-  -- Submit each opaque token through the actual Lua texture lease gate.
-  -- Empty-clip, zero-area probes cannot contribute visible pixels.
-  ui.PushClipRect(0,0,0,0,true)
-  local ok,why=pcall(drawFrameProbes,batch.textures)
-  ui.PopClipRect()
-  if not ok then native.finish(0);error(why,0) end
-  local drew
-  if tint~=WHITE and type(tint)=="table" then drew=native.finish(batch.program,components(tint))
-  else drew=native.finish(batch.program,1,1,1,1) end
-  if drew~=true then quads.nativeRetry=clock+8 end
-  return drew==true
-end
-
-local function paintFrame(instance,f,box,tint,scale,edgesOnly,quads)
+local function paintFrame(instance,f,x,y,w,h,tint,scale,edgesOnly,quads)
   local any=false
   if quads then
-    if #quads>=3 and instance.index.portable==1 then
-      local clock=activeFrame or ui.GetFrameCount()
-      if compileImageQuads and drawImageQuads then
-        if paintFrameBatch(instance,quads,tint,clock) then return true end
-      elseif not artworkCapture and paintNativeFrameBatch(instance,quads,tint,clock) then return true end
-    end
+    local clock=activeFrame or ui.GetFrameCount()
+    local r,g,b,a=drawTint(tint)
+    local draw=ui.DrawImage
     for _,q in ipairs(quads) do
-      if drawAnimation(instance,q[1],q[2],q[3],q[4],q[5],tint) then any=true end
+      local sprite=q[1]
+      -- The cached instructions own relative geometry, never a lease that
+      -- can be used on a later frame. Animation and atlas changes stay live.
+      if sprite.clock~=clock then refreshSprite(instance,sprite,clock) end
+      if sprite.texture then
+        draw(sprite.texture,x+q[2],y+q[3],x+q[4],y+q[5],
+          sprite.u0,sprite.v0,sprite.u1,sprite.v1,r,g,b,a)
+        any=true
+      end
     end
   else
-    framePieces(instance,f,box,scale,edgesOnly,function(name,x,y,w,h)
-      if drawAnimation(instance,name,x,y,w,h,tint) then any=true end
+    framePieces(instance,f,x,y,w,h,scale,edgesOnly,function(name,px,py,pw,ph)
+      if drawAnimation(instance,name,px,py,pw,ph,tint) then any=true end
     end)
   end
   return any
 end
 
-function R.Frame(instance, reference, box, tint, scale, edgesOnly, cacheInline)
+local function drawFrame(instance,reference,x,y,w,h,tint,scale,edgesOnly,cacheInline)
   local f=template(instance,reference)
-  if not f or box.w<=0 or box.h<=0 then return false end
+  if not f or w<=0 or h<=0 then return false end
   scale=math.max(0,number(scale,1))
-  local x,y,w,h=box.x,box.y,box.w,box.h
-  local quads=frameInstructions(instance,reference,f,box,scale,edgesOnly,cacheInline)
+  local quads=frameInstructions(instance,reference,f,w,h,scale,edgesOnly,cacheInline)
   ui.PushClipRect(x,y,x+w,y+h,true)
-  local ok,result=pcall(paintFrame,instance,f,box,tint,scale,edgesOnly,quads)
+  local ok,result=pcall(paintFrame,instance,f,x,y,w,h,tint,scale,edgesOnly,quads)
   ui.PopClipRect()
   if not ok then error(result,0) end
   return result
+end
+
+function R.Frame(instance, reference, box, tint, scale, edgesOnly, cacheInline)
+  return drawFrame(instance,reference,box.x,box.y,box.w,box.h,tint,scale,edgesOnly,cacheInline)
 end
 
 local function filled(box,c) if box.w>0 and box.h>0 then ui.DrawRectFilled(box.x,box.y,box.x+box.w,box.y+box.h,unpack(c)) end end
@@ -790,30 +622,45 @@ function R.PaintHealthBox(instance, box, fraction, statusTint)
   border(box, mixColor(color(instance.palette.border), tint, 0.32))
 end
 
-function R.Chrome(instance, box, opts)
-  opts=opts or {}; local scale=opts.s or box.s or 1
-  local c=color(opts.color,instance.palette.background); c={c[1],c[2],c[3],(opts.opaque and 0.97 or c[4])*(opts.alpha or 1)}
-  if not opts.frameOnly then filled(box,c) end
-  local f=template(instance,opts.template or selector(instance,"frame"))
+local function paintChrome(instance,box,f,scale,tint,alpha,background,opaque,frameOnly,backgroundOnly,drawBorder,
+                           titleHeight,cacheInline)
+  local x,y,w,h=box.x,box.y,box.w,box.h
+  if not frameOnly and w>0 and h>0 then
+    local r,g,b,a
+    if type(background)=="table" then r,g,b,a=components(background)
+    else r,g,b,a=unpack(instance.palette.background) end
+    ui.DrawRectFilled(x,y,x+w,y+h,r,g,b,(opaque and 0.97 or a)*alpha)
+  end
   local any,framed=false,false
   if f then
-    if not opts.frameOnly then any=R.Animation(instance,f.Background,box,{1,1,1,opts.alpha or 1}) end
-    if not opts.backgroundOnly and opts.border~=false then
-      framed=R.Frame(instance,f.Border,box,{1,1,1,opts.alpha or 1},scale,opts.frameOnly,opts.cacheInline)
+    if not frameOnly then any=drawAnimation(instance,f.Background,x,y,w,h,tint) end
+    if not backgroundOnly and drawBorder then
+      framed=drawFrame(instance,f.Border,x,y,w,h,tint,scale,frameOnly,cacheInline)
       any=framed or any
     end
-    if not opts.frameOnly and not opts.backgroundOnly and opts.titleHeight and f.Titlebar then
-      any=R.Frame(instance,f.Titlebar,rect(box.x,box.y,box.w,opts.titleHeight),WHITE,scale,nil,opts.cacheInline) or any
+    if not frameOnly and not backgroundOnly and titleHeight and f.Titlebar then
+      any=drawFrame(instance,f.Titlebar,x,y,w,math.max(0,titleHeight),WHITE,scale,nil,cacheInline) or any
     end
   end
-  if not framed and not opts.backgroundOnly and opts.border~=false then
+  if not framed and not backgroundOnly and drawBorder then
     border(box,instance.palette.border)
     emit(instance,"frame-art","The selected frame has incomplete artwork; using a coherent border fallback")
   end
+  return any
+end
+
+function R.Chrome(instance, box, opts)
+  opts=opts or EMPTY
+  local scale=opts.s or box.s or 1
+  local alpha=opts.alpha or 1
+  local tint=alpha==1 and WHITE or {1,1,1,alpha}
+  local f=template(instance,opts.template or selector(instance,"frame"))
+  local any=paintChrome(instance,box,f,scale,tint,alpha,opts.color,opts.opaque,opts.frameOnly,opts.backgroundOnly,
+    opts.border~=false,opts.titleHeight,opts.cacheInline)
   if opts.glow and not opts.backgroundOnly then
     local glow=color(opts.glow);local width=(opts.glowWidth or 1.5)*scale
     ui.DrawRect(box.x-width/2,box.y-width/2,box.x+box.w+width/2,box.y+box.h+width/2,
-      glow[1],glow[2],glow[3],glow[4]*(opts.alpha or 1),(opts.radius or 0)*scale,width)
+      glow[1],glow[2],glow[3],glow[4]*alpha,(opts.radius or 0)*scale,width)
   end
   return any
 end
@@ -896,42 +743,48 @@ function R.ChromeInsets(plan,instance,scale,opts)
   return entry.metrics
 end
 
+local function paintCaption(title,outer,metrics,plan,opts,palette,alpha)
+  title=tostring(title)
+  local tw,th=ui.CalcTextSize(title)
+  local l=math.max(metrics.left,metrics.titleLeft)
+  local close=metrics.close
+  local r=math.max(metrics.right,metrics.titleRight,close and close.right+close.width or 0)
+  local x=outer.x+l;local width=math.max(0,outer.w-l-r)
+  local captionColor=opts.titleColor or (plan and plan.colors or EMPTY).Text
+  local cr,cg,cb,ca
+  if type(captionColor)=="table" then cr,cg,cb,ca=components(captionColor)
+  else cr,cg,cb,ca=unpack(palette.text) end
+  ui.PushClipRect(x,outer.y,x+width,outer.y+metrics.titleHeight,true)
+  local ok,why=pcall(ui.DrawText,x+math.max(0,(width-tw)/2),
+    outer.y+math.max(0,(metrics.titleHeight-th)/2),cr,cg,cb,ca*alpha,title)
+  ui.PopClipRect()
+  if not ok then error(why,0) end
+end
+
 -- Pure drawing only. The owner registers movement/close inputs before calling
 -- this, then places its content inside ChromeInsets. No native title is covered.
 function R.WindowChrome(plan,title,outer,instance,opts)
-  opts=opts or {};local s=opts.s or outer.s or 1
-  local f=windowTemplate(plan,instance) or {}
+  opts=opts or EMPTY;local s=opts.s or outer.s or 1
+  local f=windowTemplate(plan,instance) or EMPTY
   local metrics=R.ChromeInsets(plan,instance,s,opts)
-  local chrome={s=s,template=f,border=windowFlag(plan,"Style_Border",true),
-    alpha=opts.alpha,opaque=opts.opaque,color=opts.color,cacheInline=true}
-  if windowFlag(plan,"Style_Transparent",false) then chrome.frameOnly=true end
-  R.Chrome(instance,outer,chrome)
-  local tint={1,1,1,opts.alpha or 1}
+  local alpha=opts.alpha or 1
+  local tint=alpha==1 and WHITE or {1,1,1,alpha}
+  paintChrome(instance,outer,f,s,tint,alpha,opts.color,opts.opaque,windowFlag(plan,"Style_Transparent",false),false,
+    windowFlag(plan,"Style_Border",true),nil,true)
   if metrics.titleHeight>0 then
-    R.Frame(instance,f.Titlebar,rect(outer.x,outer.y,outer.w,metrics.titleArtHeight),tint,s,nil,true)
+    drawFrame(instance,f.Titlebar,outer.x,outer.y,outer.w,metrics.titleArtHeight,tint,s,nil,true)
     local close=metrics.close
     if close and opts.close~=false then
-      local c=template(instance,f.CloseBox) or {}
+      local c=template(instance,f.CloseBox) or EMPTY
       local state=opts.closeEnabled==false and c.Disabled
         or opts.closePressed and (opts.closeHovered and c.PressedFlyby or c.Pressed)
         or opts.closeHovered and c.Flyby or c.Normal
-      R.Animation(instance,state or c.Normal,rect(outer.x+outer.w-close.right-close.width,
-        outer.y+close.top,close.width,close.height),tint)
+      drawAnimation(instance,state or c.Normal,outer.x+outer.w-close.right-close.width,
+        outer.y+close.top,close.width,close.height,tint)
     end
     if title and title~="" then
       ui.PushFont(metrics.titleFont)
-      local ok,why=pcall(function()
-        local tw,th=ui.CalcTextSize(tostring(title))
-        local l=math.max(metrics.left,metrics.titleLeft)
-        local r=math.max(metrics.right,metrics.titleRight,close and close.right+close.width or 0)
-        local x=outer.x+l;local width=math.max(0,outer.w-l-r)
-        ui.PushClipRect(x,outer.y,x+width,outer.y+metrics.titleHeight,true)
-        local c=color(opts.titleColor or (plan and plan.colors or {}).Text,instance.palette.text)
-        local success,errorText=pcall(ui.DrawText,x+math.max(0,(width-tw)/2),
-          outer.y+math.max(0,(metrics.titleHeight-th)/2),c[1],c[2],c[3],c[4]*(opts.alpha or 1),tostring(title))
-        ui.PopClipRect()
-        if not success then error(errorText,0) end
-      end)
+      local ok,why=pcall(paintCaption,title,outer,metrics,plan,opts,instance.palette,alpha)
       ui.PopFont()
       if not ok then error(why,0) end
     end
