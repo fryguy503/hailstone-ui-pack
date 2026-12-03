@@ -9,8 +9,31 @@ import unittest
 from PIL import Image
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
-from portable_layouts import literal
+from portable_layouts import ROOT, literal, read_lua
 from verify_render_matrix import compare_captures, installed_page
+
+
+class HudPageArtworkTest(unittest.TestCase):
+    def test_nemesis_group_button_states_are_packed_at_source_resolution(self):
+        # The compact Group window can clip this button out of a normal HUD capture.
+        layouts = ROOT / "layouts/Nemesis-stock"
+        index = read_lua(layouts / "index.lua")
+        cells = read_lua(layouts / "hud-page.lua")["cells"]
+        with Image.open(ROOT / "assets/pages/Nemesis-stock.png") as page:
+            for state in ("Normal", "Flyby", "Pressed", "PressedFlyby"):
+                with self.subTest(state=state):
+                    frames = index["animations"]["A_LFGBtn" + state]["frames"]
+                    self.assertTrue(frames)
+                    for frame in frames:
+                        source = index["images"][frame["image"]]["interface_path"]
+                        self.assertIn(source, cells)
+                        cell_x, cell_y, _, _ = cells[source]
+                        rect = frame["rect"]
+                        x, y, w, h = (rect[key] for key in ("x", "y", "w", "h"))
+                        with Image.open(ROOT / source) as image:
+                            expected = image.crop((x, y, x + w, y + h)).convert("RGBA")
+                        packed = page.crop((cell_x + x, cell_y + y, cell_x + x + w, cell_y + y + h))
+                        self.assertEqual(packed.tobytes(), expected.tobytes())
 
 
 class AtlasCaptureTest(unittest.TestCase):
