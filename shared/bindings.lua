@@ -110,14 +110,24 @@ function B.Shown(screen, node)
   return shown ~= false
 end
 
-function B.Text(screen, node)
+local valueTints=setmetatable({},{__mode="k"})
+local function valueTint(r,g,b,node)
+  if not node then return {r,g,b,1} end
+  local cached=valueTints[node]
+  if cached and cached[1]==r and cached[2]==g and cached[3]==b then return cached end
+  cached={r,g,b,1}
+  valueTints[node]=cached
+  return cached
+end
+
+function B.Text(screen, node, retainTint)
   local text, supplied = B.Call("windows", "Text", screen, B.Id(node))
   if supplied then return text or "" end -- explicitly empty text must hide the authored caption
   if node.type == "Label" then
     local eqType = tonumber(node.eqType)
     if eqType then
       local label, r, g, b = B.Call("character", "Label", eqType)
-      if label ~= nil then return label, r and {r, g, b, 1} or nil end
+      if label ~= nil then return label, r and valueTint(r,g,b,retainTint and node) or nil end
     end
   end
   return node.text or ""
@@ -131,7 +141,7 @@ function B.Color(screen, node, part, into)
   return into
 end
 
-function B.Gauge(screen, node)
+function B.Gauge(screen, node, retainTint)
   local fraction, text, r, g, b = B.Call("windows", "ChildGauge", screen, B.Id(node))
   local raw
   if fraction==nil then
@@ -145,7 +155,7 @@ function B.Gauge(screen, node)
   -- The host already converts special negative bands to their actual fill/tint.
   -- Only -1 means the gauge must draw nothing, including its track and caption.
   if raw == -1 then return nil, text or "", nil, raw end
-  return fraction or 0,text or "", r and {r, g, b, 1} or nil, raw
+  return fraction or 0,text or "", r and valueTint(r,g,b,retainTint and node) or nil, raw
 end
 
 function B.Click(screen, node, phase, outside)

@@ -1681,5 +1681,43 @@ do
   S.shown.BeforeHealth=false;equal(draw(),p)
   S.shown.Rows=false;equal(draw(),extra);equal(visits,4)
 end
+-- A passive Group repaint must honor explicit and absent native visibility,
+-- re-read after an action, and release its scope after nesting or an error.
+do
+  reset();S.windowHovered=false
+  local p,inst=plan(),instance()
+  p._packColorsNormalized=true
+  local previous=windows.ChildShown
+  windows.ChildShown=function(_,name)return S.shown[name]end
+  local renderer={};for k,v in pairs(R)do renderer[k]=v end
+  local nested,fail=false,false
+  renderer.Draw=function(screen,prepared)
+    local reads=M.PassiveGroupReads(screen,prepared)
+    if nested or S.windowHovered then equal(reads,nil);return true end
+    check(reads~=nil)
+    local slot={name="Authored",alias="Native",authored=false}
+    local n=node("Gauge",slot.name);n.fields.Visible=false;n.statusNativeName=slot.alias
+    local function compare(alias,authored,expected)
+      S.shown.Native,S.shown.Authored=alias,authored
+      M.Click()
+      equal(M.GroupSlotShown(reads,slot),expected)
+      equal(M.Shown(screen,n),expected)
+    end
+    reads.groupPainting=true
+    local generation=reads.groupGeneration
+    compare(nil,nil,false);check(reads.groupGeneration~=generation)
+    compare(nil,true,true);compare(false,true,false);compare(true,false,true)
+    slot.replaced=true;equal(M.GroupSlotShown(reads,slot),false)
+    nested=true;check(M.Draw(screen,p,inst,box,renderer));nested=false
+    if fail then error("controlled group paint failure") end
+    return true
+  end
+  check(M.Draw("GroupWindow",p,inst,box,renderer))
+  fail=true;check(not pcall(M.Draw,"GroupWindow",p,inst,box,renderer))
+  fail=false;check(M.Draw("GroupWindow",p,inst,box,renderer))
+  S.windowHovered=true;check(M.Draw("GroupWindow",p,inst,box,renderer))
+  equal(M.PassiveGroupReads("GroupWindow",p),nil)
+  windows.ChildShown=previous
+end
 equal(S.fonts or 0,0,"font stack")
 print("source status presenters: "..total.." assertions passed")

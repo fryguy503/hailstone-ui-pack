@@ -12,6 +12,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 CLIENT = Path(os.environ.get("HAILSTONE_CLIENT_ROOT", ROOT.parent / "hailstone-client"))
+OPTIONAL_CLIENT = os.environ.get("HAILSTONE_OPTIONAL_CLIENT_ROOT")
 LUA = os.environ.get("HAILSTONE_LUA") or shutil.which("lua5.4") or shutil.which("lua54") or shutil.which("lua")
 
 
@@ -53,6 +54,15 @@ class RendererContractTest(unittest.TestCase):
             if required:
                 calls.update(re.findall(r'\{\s*"(\w+)"\s*,\s*"(\w+)"\s*\}', required[1]))
         self.assertGreater(len(calls), 20, "audit must include semantic action adapters")
+        # Older clients resolve the same pack PNG through InterfaceImage. The
+        # renderer fixtures exercise both that fallback and the optional API.
+        optional = {("assets", "InterfaceImageByHash")}
+        self.assertTrue(optional <= calls)
+        if OPTIONAL_CLIENT:
+            candidate = (Path(OPTIONAL_CLIENT) / "src/app/lua_ui_api.inc").read_text(encoding="utf-8")
+            available = set(re.findall(r'UI_METHOD\("[^"]+",\s*"(\w+)",\s*"(\w+)"', candidate))
+            self.assertTrue(optional <= available, f"missing optional host members: {sorted(optional-available)}")
+        calls -= optional
         self.assertFalse(calls - exported, f"unregistered hs.UI members: {sorted(calls - exported)}")
 
 

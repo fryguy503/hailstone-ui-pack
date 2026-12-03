@@ -377,7 +377,15 @@ local function image(instance, name, clock, entry)
     return cached.texture,cached.w,cached.h
   end
   local texture,w,h
-  if entry.interface_path then texture,w,h=B.Call("assets","InterfaceImage",entry.interface_path) end
+  if entry.interface_path then
+    -- The packager names each PNG after its SHA-256. A supporting client
+    -- can reacquire a resident atlas without repeating a filesystem lookup.
+    if instance.hasImageByHash==nil then
+      instance.hasImageByHash=B.Function("assets","InterfaceImageByHash")~=nil
+    end
+    if instance.hasImageByHash then texture,w,h=B.Call("assets","InterfaceImageByHash",entry.interface_path) end
+    if not texture then texture,w,h=B.Call("assets","InterfaceImage",entry.interface_path) end
+  end
   if not texture and entry.path then texture,w,h=B.Call("assets","Image",entry.path) end
   if not cached then
     cached={shared=entry.path and sharedImages[entry.path:lower()]}
@@ -980,7 +988,7 @@ function R.MeasureText(instance,node,value)
   return w,h -- physical pixels, including the host's current window font scale
 end
 function R.PaintText(screen,node,box,instance,value)
-  local caption,tint=B.Text(screen,node)
+  local caption,tint=B.Text(screen,node,true)
   local enabled=B.State(screen,node)
   text(instance,node,box,value~=nil and value or caption,enabled==false and instance.palette.disabled
     or B.Color(screen,node,nil,instance.controlTint) or tint or (node.colors or EMPTY).TextColor)
@@ -1231,6 +1239,80 @@ local function gaugeArt(instance,node,x,y,w,h,s,fraction,tint,alpha,f,sections)
   end
 end
 local gaugeLayouts=setmetatable({},{__mode="k"})
+-- A compiled, horizontal gauge uses the same atlas crops on every repaint.
+-- Bind the named pieces once per template; the sprite still renews its
+-- texture lease and animation frame on the current ImGui frame.
+local function gaugeSprites(instance,art)
+  if not art or art.Border then return end
+  -- A malformed ink reference still takes the generic missing-art fallback.
+  local fill=art.Fill or art.Gauge
+  if art.Background and type(art.Background)~="string" or fill and type(fill)~="string" then return end
+  local cache=instance.gaugeSprites
+  if not cache then cache={};instance.gaugeSprites=cache end
+  local sprites=cache[art]
+  if not sprites then
+    local function sprite(name)
+      if type(name)=="string" and name~="" then return packagedSprite(instance,name) end
+    end
+    sprites={background=sprite(art.Background),fill=sprite(fill),
+      lines=sprite(art.Lines),left=sprite(art.EndCapLeft),right=sprite(art.EndCapRight),
+      leftWidth=natural(instance,art.EndCapLeft),rightWidth=natural(instance,art.EndCapRight)}
+    cache[art]=sprites
+  end
+  return sprites
+end
+local function gaugeImage(instance,sprite,clock,x,y,width,height,r,g,b,a,fraction)
+  if sprite.clock~=clock then refreshSprite(instance,sprite,clock) end
+  if not sprite.texture then return false end
+  local u1=sprite.u1
+  if fraction and fraction<1 then
+    width=width*fraction
+    u1=sprite.u0+(u1-sprite.u0)*fraction
+  end
+  ui.DrawImage(sprite.texture,x,y,x+width,y+height,sprite.u0,sprite.v0,u1,sprite.v1,r,g,b,a)
+  return true
+end
+local function horizontalGauge(instance,sprites,x,y,w,h,scale,fraction,tint,alpha,sections)
+  if w<=0 or h<=0 then return end
+  local clock=activeFrame or ui.GetFrameCount()
+  local center,width=x,w
+  local left,right
+  if sections then
+    local capScale=math.min(scale,w/(sections.left+sections.right))
+    left,right=sections.left*capScale,sections.right*capScale
+    center,width=x+left,math.max(0,w-left-right)
+  end
+  if width>0 then
+    if sprites.background and not gaugeImage(instance,sprites.background,clock,center,y,width,h,1,1,1,alpha) then
+      local r,g,b,a=components(instance.palette.background)
+      ui.DrawRectFilled(center,y,center+width,y+h,r,g,b,a*alpha)
+    end
+    if sprites.fill then
+      if type(fraction)~="number" then fraction=number(fraction) end
+      if fraction>0 and fraction<infinity then
+        if fraction>1 then fraction=1 end
+        local r,g,b,a=drawTint(tint)
+        if not gaugeImage(instance,sprites.fill,clock,center,y,width,h,r,g,b,a*alpha,fraction) then
+          ui.DrawRectFilled(center,y,center+width*fraction,y+h,r,g,b,a*alpha)
+        end
+      end
+    end
+  end
+  if sprites.lines then
+    local inset=sections and sections.lines
+    if not inset or width>0 then
+      gaugeImage(instance,sprites.lines,clock,inset and center or x,y,inset and width or w,h,1,1,1,alpha)
+    end
+  end
+  if sprites.left then
+    left=left or math.min(w,sprites.leftWidth*scale)
+    if left>0 then gaugeImage(instance,sprites.left,clock,x,y,left,h,1,1,1,alpha) end
+  end
+  if sprites.right then
+    right=right or math.min(w,sprites.rightWidth*scale)
+    if right>0 then gaugeImage(instance,sprites.right,clock,x+(w-right),y,right,h,1,1,1,alpha) end
+  end
+end
 local function gaugeSections(instance,node,art,sourceWidth)
   if not art or not art.EndCapLeft or not art.EndCapRight or truth((node.fields or EMPTY).Vertical) then return end
   local left,lh=natural(instance,art.EndCapLeft)
@@ -1250,7 +1332,7 @@ local function gaugeLayout(instance,node)
   local cached=retained and gaugeLayouts[node]
   local width=(node.rect or EMPTY).w
   if cached and cached.instance==instance and cached.fields==fields and cached.art==node.art and cached.width==width then
-    return cached.template,cached.height,cached.x,cached.y,cached.sections
+    return cached.template,cached.height,cached.x,cached.y,cached.sections,cached.sprites
   end
   local art=nodeTemplate(instance,node,"Gauge")
   local sprites=art or EMPTY
@@ -1258,17 +1340,20 @@ local function gaugeLayout(instance,node)
   if height==0 then _,height=natural(instance,sprites.Fill or sprites.Gauge or sprites.Lines) end
   local x,y=number(fields.GaugeOffsetX),number(fields.GaugeOffsetY)
   local sections=gaugeSections(instance,node,art,number(width)-x)
+  local bound=retained and gaugeSprites(instance,art)
   if retained then
     gaugeLayouts[node]={instance=instance,fields=fields,art=node.art,template=art,height=height,x=x,y=y,
-      width=width,sections=sections}
+      width=width,sections=sections,sprites=bound}
   end
-  return art,height,x,y,sections
+  return art,height,x,y,sections,bound
 end
 local function gaugeTrack(box,height,x,y)
   local scale=box.s or 1
   x,y=x*scale,y*scale
-  local w,h=math.max(0,box.w-x),math.max(0,box.h-y)
-  if height>0 then h=math.min(h,height*scale) end
+  local w,h=box.w-x,box.h-y
+  if w<0 then w=0 end
+  if h<0 then h=0 end
+  if height>0 and h>height*scale then h=height*scale end
   return box.x+x,box.y+y,w,h,scale
 end
 function R.GaugeTrackRect(node,box,instance)
@@ -1281,7 +1366,7 @@ local function drawGauge(instance,screen,node,box,options,live)
   options=options or EMPTY
   local fraction,caption,tint
   if live then fraction,caption,tint=live.fraction,live.caption,live.tint
-  else fraction,caption,tint=B.Gauge(screen,node) end
+  else fraction,caption,tint=B.Gauge(screen,node,true) end
   if options.fraction~=nil then fraction=options.fraction end
   if options.caption~=nil then caption=options.caption
   elseif node.sourceGaugeCaption~=nil then caption=node.sourceGaugeCaption end
@@ -1305,15 +1390,19 @@ local function drawGauge(instance,screen,node,box,options,live)
   end
   local f=node.fields or EMPTY;local s=box.s or 1
   if not options.textOnly then
-    local art,height,offsetX,offsetY,sections=gaugeLayout(instance,node)
+    local art,height,offsetX,offsetY,sections,sprites=gaugeLayout(instance,node)
     local x,y,w,h=gaugeTrack(box,height,offsetX,offsetY)
     if not tint then
       local tintColor=(node.colors or EMPTY).FillTint
       tint=type(tintColor)=="table" and tintColor or instance.palette[gaugeRole(node.name)] or instance.palette.hp
     end
-    gaugeArt(instance,node,x,y,w,h,s,fraction,tint,alpha,art or false,sections)
+    if sprites and not truth(f.Vertical) and not truth(f.DrawLinesFill) then
+      horizontalGauge(instance,sprites,x,y,w,h,s,fraction,tint,alpha,sections)
+    else
+      gaugeArt(instance,node,x,y,w,h,s,fraction,tint,alpha,art or false,sections)
+    end
   end
-  if caption~="" then
+  if caption~=nil and caption~="" then
     text(instance,node,box,caption,B.Color(screen,node,"text",instance.controlTint) or (node.colors or EMPTY).TextColor,
       screen=="BreathWindow",number(f.TextOffsetX)*s,number(f.TextOffsetY)*s)
   end
@@ -2296,7 +2385,7 @@ local function paintNode(instance,screen,node,box)
       if enabled and events.right and ui.IsItemClicked(ui.Mouse.Right) then B.Click(screen,node,"right");consumeRight(instance) end
       tooltip(screen,node)
     end
-    local caption,tint=B.Text(screen,node)
+    local caption,tint=B.Text(screen,node,true)
     if caption~="" then
       text(instance,node,box,caption,not enabled and instance.palette.disabled or B.Color(screen,node,nil,instance.controlTint) or tint or (node.colors or EMPTY).TextColor)
     end
@@ -2354,7 +2443,7 @@ function R.PaintControl(screen,node,box,instance,options)
       text(instance,node,box,options.caption,options.tint)
       return true
     end
-    local caption,tint=B.Text(screen,node)
+    local caption,tint=B.Text(screen,node,true)
     text(instance,node,box,options.caption~=nil and options.caption or caption,
       options.tint or B.Color(screen,node,nil,instance.controlTint) or tint or (node.colors or EMPTY).TextColor)
   elseif kind=="Button" or kind=="InvSlot" or kind=="HotButton" or kind=="SpellGem" then
@@ -2406,10 +2495,14 @@ local function drawChildren(instance,screen,plan,box)
   if plan.type=="Page"then R.PaintControl(screen,plan,box,instance)end
   children(instance,screen,plan,box)
 end
-function R.DrawChildren(screen,plan,instance,box)
+function R.DrawChildren(screen,plan,instance,box,adapter)
+  local borrow=adapter and adapter.BorrowsDrawRects==true and instance.index.portable==1
+    and adapter==B.Presenter(screen)
+  local childPrefix
+  if borrow then childPrefix=B.UnderlayPrefix(screen) end
   local previous,positions=borrowDrawRects,paintProvider
   local prefix,cull=underlayPrefix,cullClipped
-  borrowDrawRects,underlayPrefix,cullClipped,paintProvider=false,nil,nil,nil
+  borrowDrawRects,underlayPrefix,cullClipped,paintProvider=borrow,childPrefix,nil,nil
   local ok,why=presenterCall(screen,drawChildren,instance,screen,plan,box)
   borrowDrawRects,paintProvider=previous,positions
   underlayPrefix,cullClipped=prefix,cull
@@ -2458,6 +2551,110 @@ function R.CanDraw(plan,instance,screen)
   return ok,why
 end
 
+local paintGroup
+do
+  local plans=setmetatable({},{__mode="k"})
+  local sourcePaint=R.PaintControl
+  local function slotFor(node,adapter)
+    return {node=node,name=sourceId(node),alias=node.statusNativeName,
+      authored=(node.fields or EMPTY).Visible~=false,replaced=node.statusReplaced,
+      row=adapter.PassiveGroupRow(node)}
+  end
+  local function groupPlan(plan,adapter)
+    local root=retainedGroup(plan)
+    if not root or root.flow then return false end
+    local slots={snapshot=not root.leaves}
+    local rowCount=0
+    for i,node in ipairs(root.source) do
+      if not node._packColorsNormalized then return false end
+      local slot=slotFor(node,adapter)
+      if node.type=="Screen" or node.type=="Page" then
+        -- Only collapse a pure clipping wrapper. A decorated or specialized
+        -- screen needs the normal sibling-background and presenter passes.
+        local art=(node.art or EMPTY).drawTemplate
+        local template=(node.fields or EMPTY).DrawTemplate
+        if art and art~="" or template and template~="" or slot.row or node.statusGroupPaintOnly
+            or node.statusHealthColumn or node.statusHealthRow~=nil or node.statusHealthPercentGauge then return false end
+        local group=retainedGroup(node)
+        if not group or group.flow or not group.leaves or #group.source~=1 then return false end
+        local child=group.source[1]
+        if not child._packColorsNormalized then return false end
+        slot.child=slotFor(child,adapter)
+        if not slot.child.row then return false end
+        rowCount=rowCount+1
+      elseif node.children and #node.children>0 then return false
+      elseif slot.row then rowCount=rowCount+1 end
+      slots[i]=slot
+    end
+    return rowCount>0 and slots or false
+  end
+  local function position(slot,parent)
+    local at=sourceGeometry(slot.node,parent,slot)
+    slot.x0,slot.y0,slot.x1,slot.y1=clipBounds(slot.node,at.x,at.y,at.w,at.h,at.s)
+    slot.drawable=at.w>0 and at.h>0
+  end
+  local function drawRect(slot,scratch)
+    scratch.x,scratch.y,scratch.w,scratch.h,scratch.s=slot.x,slot.y,slot.w,slot.h,slot.s
+    return scratch
+  end
+  local function row(slot,instance,draw,scratch)
+    if slot.x0<clipRight and slot.x1>clipLeft and slot.y0<clipBottom and slot.y1>clipTop then
+      ui.PushClipRect(slot.x0,slot.y0,slot.x1,slot.y1,true);drawClipDepth=drawClipDepth+1
+      draw(slot.node,drawRect(slot,scratch),instance,R,slot.row)
+      ui.PopClipRect();drawClipDepth=drawClipDepth-1
+    end
+  end
+  paintGroup=function(instance,screen,plan,box)
+    local scope=layoutReader(screen,"PassiveGroupReads")
+    local reads=scope and scope(screen,plan)
+    if not reads or paintFilter or underlayPrefix~=false or R.PaintControl~=sourcePaint
+        or R.Geometry~=sourceGeometry or B.UseHostRect~=sourceHostRect then return children(instance,screen,plan,box) end
+    local slots=plans[plan]
+    if slots==nil then slots=groupPlan(plan,paintProvider);plans[plan]=slots end
+    if not slots then return children(instance,screen,plan,box) end
+    reads.groupPainting=true
+    if slots.x~=box.x or slots.y~=box.y or slots.w~=box.w or slots.h~=box.h or slots.s~=box.s then
+      for _,slot in ipairs(slots) do
+        position(slot,box)
+        if slot.child then position(slot.child,slot) end
+      end
+      slots.x,slots.y,slots.w,slots.h,slots.s=box.x,box.y,box.w,box.h,box.s
+    end
+    local shown,draw=paintProvider.GroupSlotShown,paintProvider.PaintGroupRow
+    local scratch=reads.groupRect
+    if not scratch then scratch={};reads.groupRect=scratch end
+    local snapshot,gen=slots.snapshot,reads.groupGeneration
+    -- The general nested layout fixes sibling membership before painting.
+    -- A model action can still hide a later sibling immediately. Flat
+    -- fixed layouts sample live membership at each sibling instead.
+    if snapshot then
+      for _,slot in ipairs(slots) do slot.visible=shown(reads,slot) end
+    end
+    for _,slot in ipairs(slots) do
+      if slot.drawable and (not snapshot or slot.visible) then
+        if slot.child or slot.row then
+          if snapshot and gen==reads.groupGeneration or shown(reads,slot) then
+            local child=slot.child
+            if child then
+              if child.drawable and slot.x0<clipRight and slot.x1>clipLeft and slot.y0<clipBottom
+                  and slot.y1>clipTop and shown(reads,child) then
+                local l,t,r,b=clipLeft,clipTop,clipRight,clipBottom
+                clipLeft,clipTop=math.max(l,slot.x0),math.max(t,slot.y0)
+                clipRight,clipBottom=math.min(r,slot.x1),math.min(b,slot.y1)
+                ui.PushClipRect(slot.x0,slot.y0,slot.x1,slot.y1,true);drawClipDepth=drawClipDepth+1
+                row(child,instance,draw,scratch)
+                ui.PopClipRect();drawClipDepth=drawClipDepth-1
+                clipLeft,clipTop,clipRight,clipBottom=l,t,r,b
+              end
+            else row(slot,instance,draw,scratch) end
+          end
+        else drawNode(instance,screen,slot.node,drawRect(slot,scratch)) end
+      end
+    end
+    reads.groupPainting=nil
+  end
+end
+
 function R.Draw(screen,plan,instance,target,adapter,skipPaint,viewport)
   local ok,why
   if adapter~=nil then
@@ -2499,7 +2696,7 @@ function R.Draw(screen,plan,instance,target,adapter,skipPaint,viewport)
   cullClipped=adapter and adapter.CullClipped
   viewport=viewport or target
   clipLeft,clipTop,clipRight,clipBottom=viewport.x,viewport.y,viewport.x+viewport.w,viewport.y+viewport.h
-  local success,drawError=presenterCall(screen,children,instance,screen,plan,target)
+  local success,drawError=presenterCall(screen,screen=="GroupWindow" and paintGroup or children,instance,screen,plan,target)
   paintFilter,borrowDrawRects,paintProvider=outerPaintFilter,outerBorrowed,outerPositions
   underlayPrefix,cullClipped=prefix,cull
   clipLeft,clipTop,clipRight,clipBottom=left,top,right,bottom

@@ -543,6 +543,56 @@ run("passive status clipping preserves overflowing captions and active children"
   rawset(_G,"hailstone_skin_status_presenters",previous)
   api.windows.ChildShown,api.windows.ChildUnder=oldVisible,oldUnder
 end)
+run("passive fixed Group rows preserve clipping, input visibility and borrowed geometry",function()
+  local I=fixture({version=2,portable=1,windows={},images={},animations={},templates={}})
+  local prior=rawget(_G,"hailstone_skin_status_presenters")
+  local button=node("Button","Change",0,0,8,8)
+  local clip=node("Screen","MemberClip",5,3,20,18)
+  local member=node("Gauge","Member",2,2,40,10)
+  local hidden=node("Gauge","Hidden",9,3,12,8)
+  local added=node("Gauge","Added",5,8,12,8)
+  for _,n in ipairs({button,clip,member,hidden,added})do n._packColorsNormalized=true end
+  clip.children={member}
+  local doc=plan(button,clip,hidden,added);R.RetainLayout(doc)
+  local reads,visible,rows,generic={},{},{},{}
+  local adapter={BorrowsDrawRects=true,CanDraw=function()return true end,Handles=function()return true end}
+  function adapter.PassiveGroupReads()if not reads.groupPainting then return reads end end
+  function adapter.PassiveGroupRow(n)return n.type=="Gauge" and true end
+  function adapter.GroupSlotShown(_,slot)return visible[slot.name]~=false end
+  function adapter.Shown(_,n)return visible[n.name]~=false end
+  function adapter.CullClipped(_,n)return n.type=="Gauge" end
+  function adapter.PaintGroupRow(n,rect)
+    rows[#rows+1]=n.name..":"..rect.x
+    rect.x=-1000 -- A painter can only borrow this invocation's draw rectangle.
+  end
+  function adapter.DrawControl(_,n)
+    if n==button then
+      visible.Hidden,visible.Added=false,true
+      reads.groupGeneration=(reads.groupGeneration or 0)+1
+    end
+    generic[#generic+1]=n.name
+    return n.type~="Screen"
+  end
+  rawset(_G,"hailstone_skin_status_presenters",adapter)
+  local function paint(root,at,viewport)
+    visible.Hidden,visible.Added=true,false
+    rows,generic={},{}
+    check(R.Draw("GroupWindow",root,I,at,adapter,nil,viewport))
+    return table.concat(rows,","),table.concat(generic,",")
+  end
+  equal(paint(doc,box),"Member:17")
+  equal(paint(doc,box),"Member:17","cached geometry survives a mutating painter")
+  equal(paint(doc,{x=25,y=10,w=200,h=100,s=2}),"Member:39")
+  equal(paint(doc,box,{x=45,y=20,w=20,h=50}),"","member clips to its wrapper")
+  local flat=plan(button,hidden,added);R.RetainLayout(flat)
+  equal(paint(flat,box),"Added:15","a flat sibling can become visible after an action")
+  local previousPaint=R.PaintControl
+  R.PaintControl=function(...)return previousPaint(...)end
+  local borrowed,ordinary=paint(doc,box)
+  equal(borrowed,"");check(ordinary:find("Member",1,true),"public overridden painter is respected")
+  R.PaintControl=previousPaint
+  rawset(_G,"hailstone_skin_status_presenters",prior)
+end)
 run("packaged target layer queries are confined to the live con indicator",function()
   local I=fixture({version=2,portable=1,windows={},images={},animations={},templates={}})
   local root=plan(node("Label","Label",0,0,15,15),node("StaticAnimation","A_TargetBoxStaticAnim1",0,0,15,15))
@@ -914,6 +964,42 @@ run("authored three-piece gauges preserve caps and crop the live center",functio
   equal(draws[1][2],12);equal(draws[2][2],12,"full-width source tracks retain overlays")
   art.Background="Track";n.fields.Vertical=true;draws=sample(156,1,.5)
   equal(draws[2][2],12);equal(draws[2][4],166);equal(draws[2][3],35.5)
+end)
+run("compiled gauge pieces match live source art through animation and atlas loss",function()
+  local animations={}
+  for name,span in pairs({Left={0,4},Track={4,12},Right={16,4}}) do
+    animations[name]={frames={{image="Sheet",rect={x=span[1],y=0,w=span[2],h=8}}}}
+  end
+  animations.Fill={cycle=true,frames={
+    {image="Sheet",rect={x=4,y=8,w=12,h=8},duration=100},
+    {image="Sheet",rect={x=20,y=8,w=12,h=8},duration=100}}}
+  local I=fixture({version=2,portable=1,windows={},images={Sheet={path="sheet"}},animations=animations,
+    templates={Gauge={fields={Background="Track",Fill="Fill",Lines="Track",EndCapLeft="Left",EndCapRight="Right"}}}})
+  local gauge=node("Gauge","HP",0,0,20,8)
+  gauge.art.drawTemplate="Gauge"
+  local function recordPaint(compiled,at,fraction)
+    gauge._packColorsNormalized=compiled
+    S.draws,S.events={},{}
+    R.PaintGauge("Test",gauge,at,I,{fraction=fraction,caption="",tint={64,192,128,224}})
+    local calls={}
+    for _,draw in ipairs(S.draws) do calls[#calls+1]=table.concat(draw,",",1,draw.n) end
+    for _,event in ipairs(S.events) do
+      if event.kind=="fill" then calls[#calls+1]="rect "..table.concat(event.args,",",1,event.args.n) end
+    end
+    return table.concat(calls,"\n"),#S.draws
+  end
+  for i,frame in ipairs({
+    {40,1,0.25,{"first",64,32},5},{40,1.5,0.75,{"replacement",128,64},5},
+    {3,2,1,{"replacement",128,64},2},{40,1,0.5,false,0},{40,1,0,{"recovered",64,32},4},
+  }) do
+    S.frame,S.time=i,i%2==0 and 0.15 or 0.05
+    S.assetInfo={sheet=frame[4]}
+    local at={x=10+i,y=-5+i,w=frame[1],h=18,s=frame[2]}
+    local expected=recordPaint(false,at,frame[3])
+    local actual,count=recordPaint(true,at,frame[3])
+    equal(count,frame[5]);equal(actual,expected,"same quads and fallback at frame "..i)
+    if not frame[4] then check(actual:find("rect",1,true),"an unavailable atlas still paints the track and fill") end
+  end
 end)
 run("partial gauge templates preserve transparent draw layers",function()
   local I,index=artFixture()
@@ -1787,6 +1873,22 @@ run("bundled artwork takes precedence and is looked up once per frame",function(
   equal(calls,1)
   S.frame=S.frame+1;S.interfaceImages={};S.assetInfo={[original]={"game",64,32}};S.draws={}
   check(R.Animation(I,"Sheet",box));equal(S.draws[1][1],"game","missing bundled art retains game fallback")
+end)
+run("content-addressed artwork reacquires a live handle and falls back on misses",function()
+  local atlas="assets/"..string.rep("b",64)..".png"
+  local I=fixture({version=2,windows={},images={Sheet={interface_path=atlas,path="uifiles/test/original.tga"}}})
+  local reads,handle=0,"first-resident"
+  api.assets.InterfaceImageByHash=function(path)
+    equal(path,atlas);reads=reads+1
+    if handle then return handle,64,32 end
+  end
+  check(R.Animation(I,"Sheet",box));check(R.Animation(I,"Sheet",box));equal(reads,1)
+  equal(S.draws[2][1],"first-resident")
+  S.frame=S.frame+1;handle="reloaded"
+  check(R.Animation(I,"Sheet",box));equal(S.draws[3][1],"reloaded");equal(reads,2)
+  S.frame=S.frame+1;handle=nil;S.interfaceImages={[atlas]={"edited",64,32}}
+  check(R.Animation(I,"Sheet",box));equal(S.draws[4][1],"edited");equal(reads,3)
+  api.assets.InterfaceImageByHash=nil
 end)
 run("packaged frame instructions keep tint animation and texture live",function()
   S.bundled=true

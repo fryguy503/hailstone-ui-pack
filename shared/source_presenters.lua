@@ -547,28 +547,53 @@ end
 
 local function drawPlayer(screen, plan, instance, box, R, panel)
   local saved = playerBody(plan, panel)
+  -- These two skins move controls into a separate header. Their edited body
+  -- becomes immutable only after playerBody has finished moving the gauges.
+  local retain = plan._packColorsNormalized and R.RetainLayout
+  if retain and saved.retain ~= retain then
+    retain(saved.body)
+    saved.retain = retain
+  end
+  local scratch = activePlayer.panel
+  if not scratch then
+    scratch = {card = {}, title = {}, body = {}, options = {}, tint = {1, 1, 1, 1}}
+    activePlayer.panel = scratch
+  end
   local scale = box.s or 1
   local header = math.min(panel.height * scale, math.max(0, box.h - scale))
   local inset = math.min(4 * scale, box.w / 8)
-  local card = {x = box.x + inset, y = box.y, w = box.w - inset * 2, h = header, s = scale}
+  local card = scratch.card
+  card.x, card.y, card.w, card.h, card.s = box.x + inset, box.y, box.w - inset * 2, header, scale
   local fraction, gaugeName, raw, r, g, b = P.CharacterGauge(1)
   local name = call("character", "Name")
   if not name or name == "" then name = gaugeName or "" end
-  local tint = r and {r, g, b, 1}
   if header > 0 then
+    local tint
+    if r then
+      tint = scratch.tint
+      tint[1], tint[2], tint[3] = r, g, b
+    end
     R.PaintHealthBox(instance, card, (raw == nil or raw >= 0) and fraction or nil, tint)
-    local title = {x = card.x + inset, y = card.y, w = card.w - inset * 2, h = math.min(20 * scale, header), s = scale}
+    local title, options = scratch.title, scratch.options
+    title.x, title.y, title.w, title.h, title.s = card.x + inset, card.y, card.w - inset * 2, math.min(20 * scale, header), scale
+    options.caption, options.tint = name:match("^[^\r\n]*"), instance.palette.text
     ui.PushClipRect(title.x, title.y, title.x + title.w, title.y + title.h, true)
-    local ok, errorText = pcall(R.PaintControl, screen, saved.caption, title, instance,
-      {caption = name:match("^[^\r\n]*"), tint = instance.palette.text})
+    local ok, errorText = pcall(R.PaintControl, screen, saved.caption, title, instance, options)
     ui.PopClipRect()
+    options.caption, options.tint = nil, nil
     if not ok then error(errorText, 0) end
     if panel.move then
-      R.DrawChildren(screen, playerRows(screen, saved, inset / scale, title.w / scale, header, scale), instance, card)
+      local rows = playerRows(screen, saved, inset / scale, title.w / scale, header, scale)
+      if retain and rows.retain ~= retain then
+        retain(rows)
+        rows.retain = retain
+      end
+      R.DrawChildren(screen, rows, instance, card, P)
     end
   end
-  return R.Draw(screen, saved.body, instance, {x = box.x, y = box.y + header, w = box.w,
-    h = math.max(1, box.h - header), s = scale}, P)
+  local body = scratch.body
+  body.x, body.y, body.w, body.h, body.s = box.x, box.y + header, box.w, math.max(1, box.h - header), scale
+  return R.Draw(screen, saved.body, instance, body, P)
 end
 local function managedItemNode(name)
   return name=="IconButton"or name=="ItemDescription"or name=="IDW_ModButton"or name=="IDW_ModButtonLabel"

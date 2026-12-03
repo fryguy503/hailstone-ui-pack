@@ -181,6 +181,7 @@ end
 local function resetReads()
   local reads=drawReads
   while reads do
+    if reads.groupPainting then reads.groupGeneration=(reads.groupGeneration or 0)+1 end
     if reads.extendedState then reads.extendedState.extendedShownValid=false end
     if reads.castState then reads.castState.castShownValid=false end
     clearReads(reads)
@@ -2189,7 +2190,7 @@ local function drawPrepared(screen,plan,instance,client,R)
       or modern_spell_drag~=nil and modern_spell_drag_frame==s.drawFrame or windowHovered()
   elseif screen=="GroupWindow" then
     local s=state(instance,screen)
-    reads.groupState=s
+    reads.groupState,reads.groupPlan=s,plan
     -- A held row still needs its release and drag handling outside the window.
     reads.groupInteractive=not plan._packColorsNormalized or not windowHovered or s.groupHeld or windowHovered()
   end
@@ -2205,6 +2206,7 @@ local function drawPrepared(screen,plan,instance,client,R)
   elseif reads.groupState then
     reads.groupState.groupHeld=reads.groupActive
     reads.groupState,reads.groupActive,reads.groupInteractive=nil,nil,nil
+    reads.groupPlan,reads.groupPainting=nil,nil
   end
   drawReads=reads.previous
   reads.screen,reads.previous,reads.buffLayout,reads.buffNames,reads.buffInteractive=nil,nil,nil,nil,nil
@@ -2253,4 +2255,50 @@ function M.OwnsScroll(screen,plan,instance,R)
   return prepared.statusGroupReflow==true
 end
 rawset(_G,"hailstone_skin_status_presenters",M)
+-- An immutable Group layout can retain row classification and geometry. Only
+-- the outer stock, passive paint may borrow that plan's scratch visibility.
+-- Interactive rows still use DrawControl, including release outside a window.
+do
+  local shown,draw,cull,filter=M.Shown,M.DrawControl,M.CullClipped,M.FilterPaintPositions
+  function M.PassiveGroupReads(screen,plan)
+    local reads=drawReads
+    if screen~="GroupWindow" or not reads or reads.groupPlan~=plan or reads.groupInteractive~=false
+        or reads.groupPainting or coverageProbe or M.Shown~=shown or M.DrawControl~=draw or M.AfterControl
+        or M.CullClipped~=cull or M.FilterPaintPositions~=filter then return end
+    local outer=reads.previous
+    while outer do
+      if outer.groupPainting then return end
+      outer=outer.previous
+    end
+    return reads
+  end
+  local function visibility(reads,name)
+    local value=reads.shown[name]
+    if value==nil then
+      value=reads.readShown("GroupWindow",name)
+      if value==nil then value=unconstrained end
+      reads.shown[name]=value
+    end
+    return value
+  end
+  function M.GroupSlotShown(reads,slot)
+    if slot.replaced then return false end
+    if slot.alias then
+      local value=visibility(reads,slot.alias)
+      if value~=unconstrained then return value end
+    end
+    local value=visibility(reads,slot.name)
+    return value~=false and (value~=unconstrained or slot.authored)
+  end
+  function M.PassiveGroupRow(node)
+    if node.statusGroupPaintOnly or node.statusHealthColumn
+        or node.statusHealthRow~=nil or node.statusHealthPercentGauge then return end
+    local control=classifyDraw("GroupWindow",node,drawMetadata.GroupWindow)
+    if control and control.row then return control end
+  end
+  function M.PaintGroupRow(node,box,instance,R,control)
+    return drawRow("GroupWindow",node,box,instance,R,control.row,control.canonical,
+      control.hpLabel,control.extendedKind,control.hitId)
+  end
+end
 return M
