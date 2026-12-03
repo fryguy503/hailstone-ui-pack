@@ -1,9 +1,9 @@
 hailstone-addon 1
 name ui-pack
 kind ui
-version 0.2.0-preview.15
+version 0.2.0-preview.16
 min_client 0.7.1-beta
 author Fryguy
 description Twenty ready-to-use Lua interfaces with bundled layouts and UI artwork.
 caps none
-package any 26194908 73675288084f9581afb9c683128fb2b5ae7f987933071d1a16b7062d6618f91c ui-pack-0.2.0-preview.15.zip
+package any 26181888 6db6b97dc503d0940da4cde17dd8252d5e83da4f6dbfff1c5a39a47ab73e3097 ui-pack-0.2.0-preview.16.zip

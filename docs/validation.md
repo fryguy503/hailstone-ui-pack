@@ -4,6 +4,15 @@ The normal addon ships all twenty Lua layout sets. Startup uses its installed
 `lib/layouts/` modules and approved Default inheritance, without a local compiler
 or private `ui-data/` setup. No XML renderer is shipped or used.
 
+## Preview 16
+
+Preview 16 uses the original scalar Player property readers on every client.
+Two counterbalanced sessions per skin alternated both paths inside one VM, in
+ten-repaint blocks. Across 3,200 repaints, Preview 15's optional classification
+path took 5.4–8.0% more Player-window CPU for Default, Duxa, Nemesis and Vert.
+Preview 16 keeps the fixed Player geometry traversal and ordinary native reads.
+All 20 skins retain their IDs, artwork, input handling and icon scaling.
+
 ## Preview 15
 
 The standard add-on installs all 20 interfaces. A fresh native install, an upgrade
