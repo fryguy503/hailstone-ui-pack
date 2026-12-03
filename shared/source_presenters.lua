@@ -1220,7 +1220,7 @@ function P.DrawControl(screen,node,box,instance,R)
       local items=lib("items")
       local previous=instance.sourceSlotNode
       instance.sourceSlotNode=node
-      local ok,why=pcall(items.InvSlot,n,nil,box.x,box.y,math.min(box.w,box.h),box.s or 1,nil)
+      local ok,why=pcall(items.DrawInvSlot or items.InvSlot,n,nil,box.x,box.y,math.min(box.w,box.h),box.s or 1,nil)
       instance.sourceSlotNode=previous
       if not ok then error(why,0) end
       return true

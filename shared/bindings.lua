@@ -18,6 +18,8 @@ local function presenter(screen)
   if scoped then activePresenter=false end
 end
 
+B.Presenter=presenter
+
 -- Resolve lazily inside the protected traversal. A nested screen gets its
 -- own binding while each presenter still reads current state from the host.
 function B.PushPresenter(screen)

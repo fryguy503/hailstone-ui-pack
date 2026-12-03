@@ -60,10 +60,16 @@ end
 local function call(module,name,...)
   local methods=API[module]
   local f=methods and rawget(methods,name)
-  if type(f)~="function"then f=fn(module,name)end
-  if type(f)=="function"then
-    return f(...)
-  end
+  if type(f)=="function"then return f(...)end
+  f=fn(module,name)
+  if f then return f(...)end
+end
+local function absent()end
+local function readMethod(module,name)
+  local methods=API[module]
+  local f=methods and rawget(methods,name)
+  if type(f)=="function"then return f end
+  return fn(module,name) or absent
 end
 local function id(node) return tostring(node.name or node.item or "") end
 local extendedSlots=setmetatable({},{__mode="k"})
@@ -165,12 +171,20 @@ local function clearReads(reads)
   reads.extendedShown,reads.extendedDragMoved=nil,nil
   reads.castShown=nil
 end
+local function bindReads(reads)
+  reads.readShown=readMethod("windows","ChildShown")
+  reads.readState=readMethod("windows","ChildState")
+  reads.readGauge=readMethod("character","Gauge")
+  reads.readChildGauge=readMethod("windows","ChildGauge")
+  if buffSlots[reads.screen] then reads.readBuff=readMethod("buffs","Slot") end
+end
 local function resetReads()
   local reads=drawReads
   while reads do
     if reads.extendedState then reads.extendedState.extendedShownValid=false end
     if reads.castState then reads.castState.castShownValid=false end
     clearReads(reads)
+    bindReads(reads)
     reads=reads.previous
   end
 end
@@ -202,7 +216,7 @@ local function childShown(screen,child)
   if value==nil and reads.extendedShown then value=reads.extendedShown[child]end
   if value==nil and reads.castShown then value=reads.castShown[child]end
   if value==nil then
-    value=call("windows","ChildShown",screen,child)
+    value=reads.readShown(screen,child)
     reads.shown[child]=value==nil and unconstrained or value
   elseif value==unconstrained then value=nil end
   return value
@@ -222,7 +236,7 @@ local function enabled(screen,child)
   if not reads or reads.screen~=screen then return call("windows","ChildState",screen,child)~=false end
   local value=reads.enabled[child]
   if value==nil then
-    value=call("windows","ChildState",screen,child)~=false
+    value=reads.readState(screen,child)~=false
     reads.enabled[child]=value
   end
   return value
@@ -257,7 +271,7 @@ local function buffInfo(screen,child,overlays,slot)
     -- On clients supporting previousName, an unchanged long spell name is
     -- returned from this slot's last read without allocating a new string.
     local names=reads.buffNames
-    local spell,ms,name,good,fade,counter,cr,cg,cb,limit,lr,lg,lb=call("buffs","Slot",screen,child,true,false,false,names and names[child])
+    local spell,ms,name,good,fade,counter,cr,cg,cb,limit,lr,lg,lb=reads.readBuff(screen,child,true,false,false,names and names[child])
     if names then names[child]=name end
     if spell then
       info=readResult(reads)
@@ -295,7 +309,7 @@ local function gaugeInfo(screen,kind)
     end
   end
   info=readResult(reads)
-  info[1],info[2],info[3],info[4],info[5],info[6]=call("character","Gauge",kind)
+  info[1],info[2],info[3],info[4],info[5],info[6]=reads.readGauge(kind)
   reads.gauges[kind]=info
   return table.unpack(info,1,6)
 end
@@ -965,16 +979,25 @@ local function indexSource(screen,plan,instance)
     end
   end
   local extendedAliases
-  if extendedFlat and stableGeometry then
+  if isExtended and stableGeometry then
     extendedAliases={}
     local names={}
-    for node in pairs(targetRows)do
+    local function observe(node)
       local name=id(node)
       local slot=nativeExtendedSlot(node)
       if (not slot or name~=slot.name) and not names[name] then
         extendedAliases[#extendedAliases+1]=name
         names[name]=true
       end
+    end
+    if extendedFlat then
+      for node in pairs(targetRows)do observe(node)end
+    else
+      -- Hidden siblings participate in a tile's wrapping and can move a
+      -- later target off its authored clip. Include every named descendant,
+      -- including labels and intermediate containers. The twenty canonical
+      -- gauges are already polled by extendedActiveRows.
+      walk(source,function(node)if node~=source then observe(node)end end)
     end
   end
   if fixedExtended then
@@ -1080,8 +1103,9 @@ local function stableBuffCoverage(record,screen,source,instance,metadata,R,w,h,l
     and record.shown==API.windows.ChildShown
     and record.geometry==R.Geometry and record.low==low and record.high==high and #record.names>0 then
     local valid=true
+    local read=readMethod("windows","ChildShown")
     for _,name in ipairs(record.names)do
-      local value=call("windows","ChildShown",screen,name)
+      local value=read(screen,name)
       if (value==nil and unconstrained or value)~=record.values[name]then valid=false;break end
     end
     if valid then return record end
@@ -1101,9 +1125,10 @@ end
 
 local function missingBuffs(screen,limit,covered,low,high)
   local missingLow,missingHigh=0,0
+  local read=not low and readMethod("buffs","Slot")
   for n=0,limit-1 do
     if not covered[buffKeys[n]] and (low and occupiedSlot(low,high,n)
-      or low==nil and call("buffs","Slot",screen,buffIds[n]))then
+      or low==nil and read(screen,buffIds[n]))then
       if n<64 then missingLow=missingLow | (1<<n) else missingHigh=missingHigh | (1<<(n-64)) end
     end
   end
@@ -1198,8 +1223,9 @@ end
 
 local function extendedActiveRows(screen,overrides)
   local active,explicit=0,0
+  local read=(drawReads or coverageProbe) and childShown or readMethod("windows","ChildShown")
   for _,row in ipairs(extendedRows)do
-    local value=childShown(screen,row.name)
+    local value=read(screen,row.name)
     if value~=false then active=active|row.bit end
     if overrides then
       overrides[row.name]=value==nil and unconstrained or value
@@ -1211,8 +1237,9 @@ end
 
 local function castVisibility(screen,children,visibility)
   local stamp=0
+  local read=(drawReads or coverageProbe) and childShown or readMethod("windows","ChildShown")
   for i,name in ipairs(children)do
-    local shown=childShown(screen,name)
+    local shown=read(screen,name)
     visibility[name]=shown==nil and unconstrained or shown
     -- nil leaves the source's Visible flag in force. True can override it.
     local override=shown==nil and 0 or shown and 1 or 2
@@ -1226,8 +1253,9 @@ local function extendedLayoutRevision(screen,metadata,shown,state)
   if not aliases then return nil end
   local revision=state.extendedLayoutRevision or 0
   local changed=false
+  local read=(drawReads or coverageProbe) and childShown or readMethod("windows","ChildShown")
   for _,name in ipairs(aliases)do
-    local value=childShown(screen,name)
+    local value=read(screen,name)
     if value==nil then value=unconstrained end
     if shown[name]~=value then
       shown[name]=value
@@ -1489,7 +1517,7 @@ local function prepare(screen,plan,instance,R)
   if stamp then
     s.layout={stamp=stamp,revision=revision,renderer=R,visit=R.VisitChildren,measure=R.MeasureChildren,geometry=R.Geometry,
       designW=designW,designH=designH,button=button,plan=prepared,width=width,height=height,
-      contentStable=not activeRows or activeRows==0}
+      contentStable=not activeRows or activeRows==0 or screen=="ExtendedTargetWnd"and not metadata.extendedFlat and revision~=nil}
   end
   return prepared,s.width,s.height
 end
@@ -1532,7 +1560,8 @@ local function drawBuff(screen,node,box,instance,R,control)
   local paint=reads and reads.buffPaint or {skipDecal=true,caption="",tint={1,1,1,1}}
   local tint=paint.tint
   tint[4]=math.max(0,math.min(1,number(fade,1)))
-  local nativeEnabled,nativeChecked=call("windows","ChildState",screen,child)
+  local getState=reads and reads.readState or readMethod("windows","ChildState")
+  local nativeEnabled,nativeChecked=getState(screen,child)
   local fields=node.fields or EMPTY
   paint.enabled,paint.checked=nativeEnabled,nativeChecked
   if nativeEnabled==nil then paint.enabled=fields.Enabled~=false end
@@ -1616,7 +1645,7 @@ local function paintStatusGauge(screen,node,box,instance,R,options,extendedKind)
     local child=id(node)
     local values=reads.childGauges[child]
     if values==nil then
-      local f,t,cr,cg,cb=call("windows","ChildGauge",screen,child)
+      local f,t,cr,cg,cb=reads.readChildGauge(screen,child)
       if f~=nil or t and t~="" or cr then
         values=readResult(reads)
         values[1],values[2],values[3],values[4],values[5]=f,t,cr,cg,cb
@@ -1900,6 +1929,42 @@ local function classifyDraw(screen,node,cache)
   cache[node]=result
   return result
 end
+-- Flow layout needs native visibility for every sibling even when only a few
+-- buff cells paint. Resolve that vector in one loop. Keep nil distinct from
+-- an explicit true, which can override a legacy Visible=false declaration.
+local buffFlowChildren=setmetatable({},{__mode="k"})
+function M.UpdateFlowVisibility(screen,children,shown)
+  local reads=drawReads
+  if not reads or reads.screen~=screen or not buffSlots[screen] or #children<8 or coverageProbe then return false end
+  local getShown=reads.readShown
+  local group=buffFlowChildren[children]
+  if group==nil then
+    group={names={},authored={}}
+    for i,node in ipairs(children)do
+      if not node._packColorsNormalized then group=false;break end
+      group.names[i]=not node.statusReplaced and id(node)
+      group.authored[i]=(node.fields or EMPTY).Visible~=false
+    end
+    buffFlowChildren[children]=group
+  end
+  if not group then return false end
+  local names,authored,values=group.names,group.authored,reads.shown
+  local changed=false
+  for i,name in ipairs(names)do
+    local visible=false
+    if name then
+      local value=values[name]
+      if value==nil then
+        value=getShown(screen,name)
+        if value==nil then value=unconstrained end
+        values[name]=value
+      end
+      visible=value~=false and (value~=unconstrained or authored[i])
+    end
+    if shown[i]~=visible then shown[i]=visible;changed=true end
+  end
+  return true,changed
+end
 local function skipEmptyBuff(screen,node)
   local reads=drawReads
   if not reads or reads.screen~=screen or not buffSlots[screen] then return false end
@@ -1914,6 +1979,49 @@ local function skipEmptyBuff(screen,node)
   -- so the same read can reject an empty control and paint a filled one.
   if node._packColorsNormalized then return not buffInfo(screen,buffIds[slot],false,slot) end
   return false
+end
+-- The renderer has already placed every sibling, including the empty cells
+-- that determine tile wrapping. A mouse-inactive group containing only buff
+-- controls has no native input to register for an empty slot.
+local buffPositionGroups=setmetatable({},{__mode="k"})
+function M.FilterPaintPositions(screen,positions)
+  local reads=drawReads
+  if not reads or reads.screen~=screen or reads.buffInteractive~=false or #positions<8 then return positions end
+  local group=buffPositionGroups[positions]
+  if group==nil then
+    group={slots={},byPosition={},visible={}}
+    local found={}
+    for index,spot in ipairs(positions)do
+      local node=spot.node
+      local control=node._packColorsNormalized and classifyDraw(screen,node,drawMetadata[screen])
+      local slot=control and (control.buff or control.label)
+      if not slot or node.children and #node.children>0 then group=false;break end
+      group.byPosition[index]=slot
+      if not found[slot]then
+        found[slot]=true
+        group.slots[#group.slots+1]=slot
+      end
+    end
+    buffPositionGroups[positions]=group
+  end
+  if not group then return positions end
+  local low,high=readOccupied(reads,screen)
+  if low==false then
+    low,high=0,0
+    for _,slot in ipairs(group.slots)do
+      if buffInfo(screen,buffIds[slot],false,slot)then
+        if slot<64 then low=low|(1<<slot) else high=high|(1<<(slot-64)) end
+      end
+    end
+  end
+  if low~=group.low or high~=group.high then
+    local visible={}
+    for index,slot in ipairs(group.byPosition)do
+      if occupiedSlot(low,high,slot)then visible[#visible+1]=positions[index]end
+    end
+    group.low,group.high,group.visible=low,high,visible
+  end
+  return group.visible
 end
 -- Only omit fully clipped controls whose painters can have no pending input.
 -- Custom widgets and generic source controls still receive their callbacks.
@@ -1967,7 +2075,7 @@ function M.DrawControl(screen,node,box,instance,R)
       end
       if s.items and s.items.InvSlot then
         local previous=instance.sourceSlotNode;instance.sourceSlotNode=node
-        local ok,why=pcall(s.items.InvSlot,slot,nil,box.x,box.y,math.min(box.w,box.h),box.s or 1,nil)
+        local ok,why=pcall(s.items.DrawInvSlot or s.items.InvSlot,slot,nil,box.x,box.y,math.min(box.w,box.h),box.s or 1,nil)
         instance.sourceSlotNode=previous
         if not ok then error(why,0)end
         return true
@@ -2066,6 +2174,7 @@ local function drawPrepared(screen,plan,instance,client,R)
     childGauges={},groupMembers={},groupPaintBox={},gaugeView={},gaugeTint={0,0,0,1},extendedCaption={},
     buffPaint={skipDecal=true,caption="",tint={1,1,1,1}},buffIconBox={},buffOverlayBox={},buffCounterTint={1,1,1,1}}end
   reads.screen,reads.previous=screen,drawReads
+  bindReads(reads)
   if screen=="ExtendedTargetWnd"then
     local s=state(instance,screen)
     reads.extendedState=s
@@ -2100,6 +2209,7 @@ local function drawPrepared(screen,plan,instance,client,R)
   drawReads=reads.previous
   reads.screen,reads.previous,reads.buffLayout,reads.buffNames,reads.buffInteractive=nil,nil,nil,nil,nil
   clearReads(reads)
+  reads.readShown,reads.readState,reads.readGauge,reads.readChildGauge,reads.readBuff=nil,nil,nil,nil,nil
   if #readPool<4 then readPool[#readPool+1]=reads end
   if not ok then error(drawn,0)end
   return drawn,why

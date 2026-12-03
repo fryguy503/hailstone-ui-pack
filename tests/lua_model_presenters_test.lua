@@ -80,6 +80,28 @@ missingList="SkillList";eq(M.CanDraw("SkillsWindow",plan({node("Listbox","SkillL
 eq(M.CanDraw("SkillsWindow",plan({node("Listbox","InventedList")}),instance),false)
 eq(M.CanDraw("SkillsWindow",plan({node("Editbox","InventedEdit")}),instance),false)
 eq(M.CanDraw("SkillsWindow",plan({node("TreeView","UnknownTree")}),instance),false)
+-- Immutable installed plans can omit decoration from admission. A hidden page,
+-- changing host availability and later visibility still determine admission.
+local projected=plan({node("Gauge","Decor"),node("Page","ModelPage",{node("Listbox","SkillList")})})
+projected._packColorsNormalized=true
+local owner={index={portable=1},plans={SkillsWindow=projected},messages={}}
+local savedShown=hs.UI.windows.ChildShown
+local visible,decorChecks=false,0
+hs.UI.windows.ChildShown=function(_,name)
+  if name=="Decor" then decorChecks=decorChecks+1 end
+  if name=="ModelPage" then return visible end
+end
+missingList="SkillList"
+eq(M.CanDraw("SkillsWindow",projected,owner),true)
+visible=true;eq(M.CanDraw("SkillsWindow",projected,owner),false)
+missingList=nil;eq(M.CanDraw("SkillsWindow",projected,owner),true)
+eq(decorChecks,0)
+-- A caller-provided, mutable plan still receives a fresh full validation.
+owner.plans={}
+eq(M.CanDraw("SkillsWindow",projected,owner),true);eq(decorChecks,1)
+projected.children[1].type="UnknownType"
+eq(M.CanDraw("SkillsWindow",projected,owner),false)
+hs.UI.windows.ChildShown=savedShown
 local unavailable=hs.UI.windows.ListRow;hs.UI.windows.ListRow=nil
 eq(M.CanDraw("SkillsWindow",plan({node("Listbox","SkillList")}),instance),false);hs.UI.windows.ListRow=unavailable
 eq(M.CanDraw("BankWnd",plan({node("Button","InventedAction")}),instance),true)

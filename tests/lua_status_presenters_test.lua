@@ -1603,5 +1603,83 @@ do
   M.DrawControl("ExtendedTargetWnd",label,box,inst,R)
   equal(#events("click"),3);equal(#events("consume"),3)
 end
+-- The whole tile participates in positioning. Empty effect controls can
+-- skip paint when the window has no pointer input, including high slots.
+do
+  reset();S.windowHovered=false
+  local p=plan(nil,400,60);p._packColorsNormalized=true
+  local spots,visible={},{}
+  for i,slot in ipairs({0,1,2,3,4,5,6,65})do
+    local n=node("Button","Buff"..slot,i*20,1,20,20)
+    n._packColorsNormalized=true
+    p.children[i],spots[i]=n,{node=n}
+  end
+  p.children[1].fields.Visible=false
+  p.children[3].fields.Visible=false
+  S.shown.Buff1=false;S.shown.Buff2=true
+  S.buffs["TargetWindow:Buff2"]={10,10000,"First"}
+  S.buffs["TargetWindow:Buff65"]={20,10000,"Second"}
+  local renderer,inst={},instance()
+  for k,v in pairs(R)do renderer[k]=v end
+  local pass,first,original=0,nil,windows.ChildShown
+  local function fromModel(_,id)return S.shown[id]end
+  windows.ChildShown=fromModel
+  renderer.Draw=function(screen)
+    pass=pass+1
+    local handled,changed=M.UpdateFlowVisibility(screen,p.children,visible)
+    check(handled);equal(visible[1],pass>=3);equal(visible[2],false);equal(visible[3],true)
+    if pass==2 then equal(changed,false)else equal(changed,pass~=4)end
+    local subset=M.FilterPaintPositions(screen,spots)
+    if pass==4 then equal(subset,spots,"a hovered tile retains all native input");return true end
+    equal(#subset,2);equal(subset[1],pass==3 and spots[1] or spots[3]);equal(subset[2],spots[8])
+    if pass==1 then first=subset
+    elseif pass==2 then equal(subset,first,"an unchanged occupied mask keeps the projection")
+    else check(subset~=first) end
+    if pass==1 then
+      windows.ChildShown=function(owner,id)if id=="Buff1"then return true end;return fromModel(owner,id)end
+      M.Click()
+      local _,updated=M.UpdateFlowVisibility(screen,p.children,visible)
+      check(updated);equal(visible[2],true,"input invalidates a replaced native reader")
+      windows.ChildShown=fromModel;M.Click()
+      M.UpdateFlowVisibility(screen,p.children,visible)
+    end
+    return true
+  end
+  for step=1,4 do
+    if step==3 then
+      S.shown.Buff0=true;S.buffs["TargetWindow:Buff2"]=nil;S.buffs["TargetWindow:Buff0"]={30,500,"Changed"}
+    end
+    if step==4 then S.windowHovered=true end
+    S.frame=S.frame+1;check(M.Draw("TargetWindow",p,inst,box,renderer))
+  end
+  windows.ChildShown=original
+end
+-- A visible sibling in a nested tile can wrap the target beyond its clip.
+-- A nonnumeric parent and sibling must both invalidate the retained plan.
+do
+  reset()
+  for row=0,19 do S.shown["ETW_Gauge"..row]=row==0 end
+  local p=plan(nil,90,40);p._packColorsNormalized=true
+  local tile=node("TileLayoutBox","Rows",0,0,80,25)
+  local pad=node("Label","BeforeHealth",0,0,80,20)
+  local hp=node("Gauge","ETW_Gauge0",0,0,80,20,42)
+  tile.children={pad,hp};p.children={tile}
+  S.shown.BeforeHealth=false
+  local renderer,inst,visits={},instance(),0
+  for k,v in pairs(R)do renderer[k]=v end
+  renderer.RetainLayout=function()end
+  renderer.VisitChildren=function(_,_,_,_,visit)
+    visits=visits+1
+    if S.shown.Rows~=false and S.shown.BeforeHealth~=true then visit(hp,hp.rect)end
+  end
+  local function draw()
+    S.frame=S.frame+1;check(M.Draw("ExtendedTargetWnd",p,inst,box,renderer));return S.drawn
+  end
+  equal(draw(),p);equal(draw(),p);equal(visits,1)
+  S.shown.BeforeHealth=true
+  local extra=draw();check(extra~=p);equal(draw(),extra);equal(visits,2)
+  S.shown.BeforeHealth=false;equal(draw(),p)
+  S.shown.Rows=false;equal(draw(),extra);equal(visits,4)
+end
 equal(S.fonts or 0,0,"font stack")
 print("source status presenters: "..total.." assertions passed")

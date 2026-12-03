@@ -257,6 +257,25 @@ local supported={Screen=true,Page=true,LayoutBox=true,HorizontalLayoutBox=true,V
 local needs={Listbox={"ListInfo","ListRow","ListClick"},Editbox={"Text","SetText"},
   Slider={"ChildState","SetSlider"},Combobox={"ComboInfo","ComboSelect"},TabBox={"TabPage","SetTabPage"},
   InvSlot={"ClickChild"},STMLbox={"Text","StmlLink"},Button={"ClickChild"}}
+local emptyChildren={}
+local admissionTrees=setmetatable({},{__mode="k"})
+-- Pure artwork, labels and gauges cannot prevent this presenter from drawing.
+-- Keep the ancestors of actual admission checks so a hidden page still hides
+-- its controls. The draw itself continues to read every visible live value.
+local function admissionTree(node,depth)
+  local keep=depth>64 or not supported[node.type] or needs[node.type] or node.type=="HotButton"
+  local children
+  if depth<=64 then
+    for _,child in ipairs(node.children or emptyChildren) do
+      local branch=admissionTree(child,depth+1)
+      if branch then
+        children=children or {}
+        children[#children+1]=branch
+      end
+    end
+  end
+  if keep or children then return {node=node,children=children or emptyChildren} end
+end
 function M.CanDraw(screen,plan,instance)
   local key=family(screen);local contract=key and contracts[key]
   if not contract or type(plan)~="table" or plan.type~="Screen" then return false,"No audited stock model" end
@@ -268,7 +287,16 @@ function M.CanDraw(screen,plan,instance)
     local _,count=call("inventory","BagInfo",screen)
     if type(count)~="number" or count<1 then return false,"Container contents unavailable" end
   end
-  local function check(node,depth)
+  local root
+  local prepared=instance and instance.modelPresenters and instance.modelPresenters[screen]
+  if plan._packColorsNormalized and instance and instance.index and instance.index.portable==1
+      and ((instance.plans and (instance.plans[screen]==plan or instance.plans[key]==plan))
+        or (prepared and prepared.plan==plan)) then
+    root=admissionTrees[plan]
+    if root==nil then root=admissionTree(plan,0) or false;admissionTrees[plan]=root end
+    if not root then return true end
+  end
+  local function check(node,depth,branch)
     if depth>64 or not supported[node.type] then return false,"Source control needs a typed adapter: "..tostring(node.type).."/"..id(node) end
     local shown=call("windows","ChildShown",screen,nativeName(screen,node))
     if shown==false or shown==nil and (node.fields or {}).Visible==false or M.Shown and M.Shown(screen,node)==false then return true end
@@ -305,10 +333,13 @@ function M.CanDraw(screen,plan,instance)
       instance.messages=instance.messages or {}
       instance.messages["source-control:"..screen..":"..name]="Source control has no host action: "..name.."; use Client tools for additional client features"
     end
-    for _,child in ipairs(node.children or {}) do local ok,why=check(child,depth+1);if not ok then return false,why end end
+    for _,child in ipairs(branch and branch.children or node.children or emptyChildren) do
+      local ok,why=check(branch and child.node or child,depth+1,branch and child)
+      if not ok then return false,why end
+    end
     return true
   end
-  return check(plan,0)
+  return check(plan,0,root)
 end
 local function copy(value)
   if type(value)~="table" then return value end

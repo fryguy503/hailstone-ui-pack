@@ -260,6 +260,56 @@ run("retained fixed source groups sample visibility before painting and respect 
   rawset(_G,"hailstone_skin_model_presenters",previous)
 end)
 
+run("a retained passive flow can project paint without changing layout or stale failure state",function()
+  local instance=fixture({version=2,portable=1,windows={},images={},animations={},templates={}})
+  local prior=rawget(_G,"hailstone_skin_model_presenters")
+  local first=node("Label","First",0,0,20,12)
+  local second=node("Label","Second",0,0,20,12)
+  local third=node("Label","Third",0,0,20,12)
+  local tiles=node("TileLayoutBox","Tiles",0,0,150,60)
+  tiles.children={first,second,third}
+  local doc=plan(tiles);R.RetainLayout(doc)
+  local draws,updates,subset={},0,{}
+  local visible,fail=true,false
+  local adapter={BorrowsDrawRects=true,Handles=function()return true end,CanDraw=function()return true end}
+  function adapter.Shown(_,n)return n~=second or visible end
+  function adapter.UpdateFlowVisibility(_,nodes,shown)
+    equal(nodes,tiles.children);updates=updates+1
+    local changed=false
+    for i,n in ipairs(nodes)do
+      local value=n~=second or visible
+      if shown[i]~=value then changed=true;shown[i]=value end
+      if fail and n==second then error("partial visibility read") end
+    end
+    return true,changed
+  end
+  function adapter.FilterPaintPositions(_,positions)
+    for i=#subset,1,-1 do subset[i]=nil end
+    for _,spot in ipairs(positions)do if spot.node~=second then subset[#subset+1]=spot end end
+    return subset
+  end
+  function adapter.DrawControl(_,n,at)
+    if n.type~="Label" then return end
+    draws[n]=at.x;return true
+  end
+  rawset(_G,"hailstone_skin_model_presenters",adapter)
+  check(R.Draw("GroupWindow",doc,instance,box,adapter));local occupied=draws[third]
+  equal(updates,1);equal(draws[second],nil);check(occupied>draws[first])
+  visible=false;fail=true
+  equal(pcall(R.Draw,"GroupWindow",doc,instance,box,adapter),false);equal(S.clips,0)
+  fail=false;draws={};check(R.Draw("GroupWindow",doc,instance,box,adapter))
+  check(draws[third]<occupied,"partial visibility writes must not leave the old tile geometry in use")
+  local native=R.Bindings.Shown;local before=updates
+  R.Bindings.Shown=function(_,n)return true end
+  draws={};check(R.Draw("GroupWindow",doc,instance,box,adapter))
+  equal(updates,before,"a replaced public visibility provider retains authority");equal(draws[third],occupied)
+  check(draws[second]~=nil,"a replacement must also receive controls omitted by the former paint filter")
+  R.Bindings.Shown=native
+  draws={};R.DrawChildren("GroupWindow",doc,instance,box)
+  check(draws[first]~=nil);equal(updates,before,"plain traversal never inherits filtering from an earlier draw")
+  rawset(_G,"hailstone_skin_model_presenters",prior)
+end)
+
 run("flat source flows preserve mutable visibility and conditional underlay order",function()
   local I=fixture({version=2,portable=1,windows={},images={},animations={},templates={}})
   local old=rawget(_G,"hailstone_skin_model_presenters")
