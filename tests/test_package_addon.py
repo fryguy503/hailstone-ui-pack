@@ -64,9 +64,11 @@ class PackageTests(unittest.TestCase):
                 self.assertEqual(sum(n.endswith("/lib/layouts/index.lua") for n in z.namelist()), 20)
                 self.assertGreater(sum("/lib/layouts/buckets/" in n for n in z.namelist()), 0)
                 inventory = json.loads((ROOT / "assets/manifest.json").read_text(encoding="utf-8"))
-                expected_images = {"ui/default/assets/" + name for name in inventory["assets"]}
-                expected_images.update(f"ui/{path.stem}/assets/" + hashlib.sha256(path.read_bytes()).hexdigest() + ".png"
-                                       for path in (ROOT / "assets/pages").glob("*.png"))
+                digests = {"ui/default/assets/" + name: entry["sha256"] for name, entry in inventory["assets"].items()}
+                for page in (ROOT / "assets/pages").glob("*.png"):
+                    digest = hashlib.sha256(page.read_bytes()).hexdigest()
+                    digests[f"ui/{page.stem}/assets/{digest}.png"] = digest
+                expected_images = set(digests)
                 self.assertTrue(expected_images, "the portable release must include its UI artwork")
                 self.assertEqual({name for name in z.namelist() if name.endswith(".png")}, expected_images)
                 notices = {"ui/default/THIRD_PARTY_NOTICES.md",
@@ -82,8 +84,7 @@ class PackageTests(unittest.TestCase):
                 for name in z.namelist():
                     if name.endswith(".png"):
                         self.assertTrue(z.read(name).startswith(b"\x89PNG\r\n\x1a\n"), name)
-                        self.assertEqual(hashlib.sha256(z.read(name)).hexdigest(),
-                                         inventory["assets"][Path(name).name]["sha256"], name)
+                        self.assertEqual(hashlib.sha256(z.read(name)).hexdigest(), digests[name], name)
                 self.assertIn(b"base=default\n", z.read("ui/DuxaUI-stock/ui.ini"))
                 self.assertIn(b"base=builtin:modern\n", z.read("ui/default/ui.ini"))
                 for name in z.namelist():
