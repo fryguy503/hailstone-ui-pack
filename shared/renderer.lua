@@ -378,7 +378,7 @@ local function image(instance, name, clock, entry)
   end
   local texture,w,h
   if entry.interface_path then
-    -- The packager names each PNG after its SHA-256. A supporting client
+    -- The packager hashes each PNG's dimensions and decoded RGBA. A supporting client
     -- can reacquire a resident atlas without repeating a filesystem lookup.
     if instance.hasImageByHash==nil then
       instance.hasImageByHash=B.Function("assets","InterfaceImageByHash")~=nil
@@ -2491,6 +2491,7 @@ function R.PaintControl(screen,node,box,instance,options)
   return true
 end
 
+local sourcePaintControl=R.PaintControl
 local function drawChildren(instance,screen,plan,box)
   if plan.type=="Page"then R.PaintControl(screen,plan,box,instance)end
   children(instance,screen,plan,box)
@@ -2664,6 +2665,11 @@ function R.Draw(screen,plan,instance,target,adapter,skipPaint,viewport)
     ok,why=adapter.CanDraw(screen,plan,instance)
   else ok,why=R.CanDraw(plan,instance,screen) end
   if not ok then return false,why end
+  local borrow=adapter and adapter.BorrowsDrawRects==true and instance.index.portable==1
+  if borrow and adapter.NativeControlsOnly then
+    borrow=B.Presenter(screen)==nil and B.DrawControl==sourceDraw and B.AfterControl==sourceAfter
+      and R.PaintControl==sourcePaintControl
+  end
   local owned=false
   if not target then
     local shown,x,y,w,h,sized,place=B.Call("windows","Replace",screen,true)
@@ -2687,7 +2693,7 @@ function R.Draw(screen,plan,instance,target,adapter,skipPaint,viewport)
   local prefix,cull=underlayPrefix,cullClipped
   local left,top,right,bottom=clipLeft,clipTop,clipRight,clipBottom
   paintFilter=skipPaint
-  borrowDrawRects=adapter and adapter.BorrowsDrawRects==true and instance.index.portable==1
+  borrowDrawRects=borrow
   -- A source presenter can omit passive empty slots from the paint list.
   -- Full geometry still drives flow, measurement, coverage and sizing.
   paintProvider=borrowDrawRects and adapter

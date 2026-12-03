@@ -34,8 +34,13 @@ do
     source={Handles=function()return false end,OpenTools=function()end,Tools=function()end}
   end
 end
-local generic={CanDraw=function(screen,plan) return R.CanDraw(plan,instance,screen) end,
-  Draw=function(screen,plan,owner,box) return R.Draw(screen,plan,owner,box) end}
+local generic={BorrowsDrawRects=true,NativeControlsOnly=true}
+function generic.CanDraw(screen,plan) return R.CanDraw(plan,instance,screen) end
+function generic.Draw(screen,plan,owner,box)
+  -- The air meter uses only the built-in control painter. Its rectangles
+  -- are temporary, like those used by the scoped status and player painters.
+  return R.Draw(screen,plan,owner,box,screen=="BreathWindow" and generic or nil)
+end
 local sourceChrome=type(rawget(R,"ChromeInsets"))=="function" and type(rawget(R,"WindowChrome"))=="function"
 local status
 do

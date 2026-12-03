@@ -486,6 +486,19 @@ run("placement scratch never changes a retained draw or visitor rectangle",funct
   equal(painted.x,65);equal(painted.y,89)
   equal(visited.x,75);equal(visited.y,109)
 end)
+run("an external air-meter painter keeps each control rectangle",function()
+  local I=fixture({version=2,portable=1,windows={},images={},animations={},templates={}})
+  local layout=plan(node("Label","First",1,2,11,8),node("Label","Second",20,2,11,8))
+  R.RetainLayout(layout)
+  local adapter={BorrowsDrawRects=true,NativeControlsOnly=true,CanDraw=function()return true end}
+  local owner=rawget(_G,"hailstone_skin_model_presenters")
+  local seen={}
+  _G.hailstone_skin_model_presenters={Handles=function(screen)return screen=="BreathWindow" end,
+    DrawControl=function(_,n,at)seen[n.name]=at;return true end}
+  check(R.Draw("BreathWindow",layout,I,box,adapter))
+  check(seen.First~=seen.Second);equal(seen.First.x,box.x+1);equal(seen.Second.x,box.x+20)
+  _G.hailstone_skin_model_presenters=owner
+end)
 run("synchronous source draws reuse placements across frames and keep clips local",function()
   local I=fixture({version=2,portable=1,windows={},images={},animations={},
     templates={Inner={type="WindowDrawTemplate",fields={}}}})

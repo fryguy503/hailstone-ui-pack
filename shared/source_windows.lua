@@ -9,6 +9,7 @@ local entries = {
 for _,entry in ipairs(entries) do
   entry.options = {closable=entry.closable, size=function() return 260,72 end}
 end
+local function emptyBody() end
 ui.window("Skin status windows", function()
   local presenter=rawget(_G,"hailstone_skin_presenters")
   if presenter and presenter.Frame then presenter.Frame() end
@@ -17,7 +18,7 @@ ui.window("Skin status windows", function()
     if API.windows.Shown(entry.screen) then
       local plan = R.Resolve(entry.screen,instance)
       if plan and R.CanDraw(plan,instance,entry.screen) then
-        hud.Window(entry.screen,entry.title,entry.options,function() end)
+        hud.Window(entry.screen,entry.title,entry.options,emptyBody)
       end
     end
   end
