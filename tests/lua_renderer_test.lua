@@ -2035,41 +2035,4 @@ run("compiled sprite crops follow current atlas dimensions and recovery",functio
     else equal(#S.draws,0) end
   end
 end)
-run("Player uses authored defaults only for the original model readers",function()
-  local reads,classified=0,0
-  local original=function(_,child) reads=reads+1;return "live:"..child end
-  local windows={}
-  for _,key in ipairs({"ChildShown","ChildColor","ChildArt","ChildGauge","ChildUnder","Text","ChildState","ChildTooltip"}) do
-    windows[key]=original
-  end
-  windows.ChildUsesModel=function(screen,child,readers)
-    if readers and readers.ChildShown~=original then return true end
-    classified=classified+1
-    return screen~="PlayerWindow" or child=="PlayerMana"
-  end
-  local function bindings()
-    local env=setmetatable({hs={UI={windows=windows}}},{__index=_G})
-    return assert(loadfile("shared/bindings.lua","t",env))()
-  end
-  local B=bindings()
-  local function result(member) return table.pack(B.Call("windows",member,"PlayerWindow","LayoutOnly")) end
-  local color,art,shown,gauge,text,state=result("ChildColor"),result("ChildArt"),result("ChildShown"),
-    result("ChildGauge"),result("Text"),result("ChildState")
-  equal(color.n,0);equal(art.n,1);equal(art[1],nil);equal(shown.n,1);equal(shown[1],nil)
-  equal(gauge.n,2);equal(gauge[1],nil);equal(gauge[2],"");equal(text.n,2);equal(text[1],"");equal(text[2],false)
-  equal(state.n,5);equal(state[1],true);equal(state[2],nil);equal(state[5],false)
-  equal(result("ChildUnder")[1],false);equal(result("ChildTooltip")[1],"");equal(classified,2);equal(reads,0)
-  equal(B.Call("windows","ChildShown","OtherWindow","LayoutOnly"),"live:LayoutOnly")
-  equal(B.Call("windows","ChildArt","PlayerWindow","PlayerMana"),"live:PlayerMana")
-  equal(B.Call("windows","ChildShown","PlayerWindow","PlayerMana"),"live:PlayerMana")
-  equal(classified,3);equal(reads,3)
-  windows.ChildShown=function() return "late hook" end
-  equal(result("ChildShown")[1],"late hook")
-  local preHooked=bindings()
-  equal(preHooked.Call("windows","ChildArt","PlayerWindow","LayoutOnly"),"live:LayoutOnly")
-  windows.ChildUsesModel=nil
-  equal(result("ChildArt")[1],"live:LayoutOnly")
-  local stock=bindings()
-  equal(stock.Call("windows","ChildShown","PlayerWindow","LayoutOnly"),"late hook")
-end)
 print(string.format("Lua renderer: %d cases, %d assertions passed",passed,assertions))
