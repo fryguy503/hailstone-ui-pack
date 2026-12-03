@@ -192,6 +192,22 @@ local function inheritFields(instance,node)
   node.fields=setmetatable(node.fields or {},meta)
 end
 
+local function hudPage(instance,index)
+  if index.portable~=1 or instance.dataRoot~="lib/layouts" or not index.skin
+      or B.Function("assets","InterfaceImageByHash") or not B.Function("assets","InterfaceImage") then return end
+  local page=load(instance,"lib/layouts/hud-page.lua")
+  if not page or type(page.skin)~="string" or page.skin:lower()~=index.skin:lower() or type(page.path)~="string" or #page.path~=75
+      or not page.path:match("^assets/[0-9a-f]+%.png$") or type(page.cells)~="table" then return end
+  local function dimension(n)return math.type(n)=="integer" and n>=1 and n<=2048 end
+  if not dimension(page.w) or not dimension(page.h) then return end
+  for _,cell in pairs(page.cells) do
+    if type(cell)~="table" or not dimension(cell[1]) or not dimension(cell[2])
+        or not dimension(cell[3]) or not dimension(cell[4])
+        or cell[1]+cell[3]>=page.w or cell[2]+cell[4]>=page.h then return end
+  end
+  return {path=page.path,w=page.w,h=page.h,cells=page.cells}
+end
+
 function R.New(profile)
   profile = profile or {}
   local key = tostring(profile.id or profile.source or profile) .. "\n" .. tostring(profile.index)
@@ -222,6 +238,7 @@ function R.New(profile)
       end
     end
     instance.index = index
+    instance.hudPage=hudPage(instance,index)
     for n, item in ipairs(index.diagnostics or {}) do
       emit(instance,"compile:"..n, tostring(item.kind or "source") .. ": " .. tostring(item.name or item.message or item.file or ""))
     end
@@ -371,6 +388,16 @@ local function image(instance, name, clock, entry)
   if not entry or not (entry.path or entry.interface_path) then
     emit(instance,"image:"..tostring(name),"Missing compiled image reference: "..tostring(name)); return nil
   end
+  local page=instance.hudPage
+  local cell=page and page.cells[entry.interface_path]
+  if cell then
+    if page.frame~=clock then
+      local texture,w,h=B.Call("assets","InterfaceImage",page.path)
+      page.frame=clock
+      page.texture=w==page.w and h==page.h and texture or nil
+    end
+    if page.texture then return page.texture,cell[3],cell[4],cell end
+  end
   local cacheKey=entry.interface_path or entry.path
   local cached=instance.textures[cacheKey]
   if cached and cached.frame==clock then
@@ -415,17 +442,22 @@ local function finite(value)
   local n=tonumber(value)
   return n and n==n and n~=math.huge and n~=-math.huge and n or nil
 end
-local function spriteUV(instance,name,part,tw,th)
+local function spriteUV(instance,name,part,tw,th,cell)
   local crop=part and part.rect
+  local x,y,w,h=0,0,tw,th
   if crop then
     local cx,cy=finite(crop.x),finite(crop.y)
     local cw,ch=finite(crop.w),finite(crop.h)
     if not cx or not cy or not cw or not ch or cx<0 or cy<0 or cw<=0 or ch<=0 or cx+cw>tw or cy+ch>th then
       emit(instance,"crop:"..name,"Artwork crop is outside its actual texture: "..name);return false
     end
-    return cx/tw,cy/th,(cx+cw)/tw,(cy+ch)/th
+    x,y,w,h=cx,cy,cw,ch
   end
-  return 0,0,1,1
+  if cell then
+    x,y=cell[1]+x,cell[2]+y
+    tw,th=instance.hudPage.w,instance.hudPage.h
+  end
+  return x/tw,y/th,(x+w)/tw,(y+h)/th
 end
 local function resolveAnimation(instance,name,at,clock)
   local animation=find(instance,"animations",name)
@@ -434,9 +466,9 @@ local function resolveAnimation(instance,name,at,clock)
     return false -- ItemIcon/ChildArt/GemInfo provide actual cells; never paint a whole item atlas.
   end
   local part=frame(animation,at)
-  local texture,tw,th=image(instance,part and part.image or name,clock)
+  local texture,tw,th,cell=image(instance,part and part.image or name,clock)
   if not texture or not tw or not th or tw<=0 or th<=0 then return false end
-  local u0,v0,u1,v1=spriteUV(instance,name,part,tw,th)
+  local u0,v0,u1,v1=spriteUV(instance,name,part,tw,th,cell)
   if u0==false then return false end
   return texture,u0,v0,u1,v1
 end
@@ -467,13 +499,13 @@ local function refreshSprite(instance,sprite,clock)
     if not sprite.atlas then emit(instance,"image:"..name,"Missing compiled image reference: "..name) end
   end
   if not sprite.atlas then sprite.texture=nil;return end
-  local texture,w,h=image(instance,name,clock,sprite.atlas)
+  local texture,w,h,cell=image(instance,name,clock,sprite.atlas)
   if not texture or not w or not h or w<=0 or h<=0 then sprite.texture=nil;return end
   -- Only the texture lease is frame-local. A crop remains valid while both
   -- its selected animation frame and the current atlas dimensions match.
-  if sprite.part~=part or sprite.width~=w or sprite.height~=h then
-    sprite.u0,sprite.v0,sprite.u1,sprite.v1=spriteUV(instance,sprite.name,part,w,h)
-    sprite.part,sprite.width,sprite.height=part,w,h
+  if sprite.part~=part or sprite.width~=w or sprite.height~=h or sprite.cell~=cell then
+    sprite.u0,sprite.v0,sprite.u1,sprite.v1=spriteUV(instance,sprite.name,part,w,h,cell)
+    sprite.part,sprite.width,sprite.height,sprite.cell=part,w,h,cell
   end
   sprite.texture=sprite.u0~=false and texture or nil
 end

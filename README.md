@@ -96,6 +96,15 @@ python tools/package_addon.py --out . --root-manifest
 python -m unittest discover -s tests -p "test_*.py" -v
 ```
 
+The populated HUD uses a texture page in each skin's artwork folder on older
+clients. The page combines complete source sheets and repeats the outer texels
+for bilinear filtering. Clients with content-addressed texture lookup use the
+individual sheets. The same sheets also supply missing-page fallbacks.
+
+Run `python tools/build_hud_pages.py` with Pillow to regenerate the pages from
+the included source artwork. To update one skin's working set, pass its catalog
+ID with `--skin` and its stock-client captures with `--draw-stream`.
+
 After a local installation, capture isolated login previews:
 
 ```powershell

@@ -85,6 +85,39 @@ def _asset_inventory(root):
     return inventory, unresolved
 
 
+def _hud_page(root, skin, folder, inventory, literals):
+    descriptor = folder / "hud-page.lua"
+    if not descriptor.exists():
+        return {}
+    descriptor = _owned(root, descriptor)
+    page = literals.read_lua(descriptor)
+    if not isinstance(page, dict) or page.get("skin") != skin or not inventory:
+        raise ValueError(f"Invalid HUD page descriptor: {skin}")
+    path = page.get("path")
+    if not isinstance(path, str) or not re.fullmatch(r"assets/[0-9a-f]{64}\.png", path):
+        raise ValueError(f"Invalid HUD page path: {skin}")
+    texture = _owned(root, root / "assets/pages" / (skin + ".png"))
+    image = _png(texture)
+    if (page.get("w"), page.get("h")) != (image["width"], image["height"]) or image["sha256"] != path[7:-4]:
+        raise ValueError(f"HUD page size or digest mismatch: {skin}")
+    cells = page.get("cells")
+    if max(page["w"], page["h"]) > 2048 or not isinstance(cells, dict) or not 1 <= len(cells) <= 128:
+        raise ValueError(f"Unsupported HUD page dimensions or sheet count: {skin}")
+    occupied = []
+    for name, cell in cells.items():
+        asset = inventory["assets"].get(name.removeprefix("assets/")) if isinstance(name, str) and name.startswith("assets/") else None
+        if not asset or not isinstance(cell, list) or len(cell) != 4 or any(type(n) is not int or n <= 0 for n in cell):
+            raise ValueError(f"Invalid HUD source sheet: {skin}")
+        x, y, w, h = cell
+        if (w, h) != (asset["width"], asset["height"]) or x+w >= page["w"] or y+h >= page["h"]:
+            raise ValueError(f"HUD source sheet exceeds its page: {skin}/{name}")
+        extent = (x-1, y-1, x+w+1, y+h+1)
+        if any(extent[0] < r and extent[2] > l and extent[1] < b and extent[3] > t for l, t, r, b in occupied):
+            raise ValueError(f"Overlapping HUD sheet gutters: {skin}/{name}")
+        occupied.append(extent)
+    return {f"ui/{skin}/lib/layouts/hud-page.lua": descriptor, f"ui/{skin}/" + path: texture}
+
+
 def _portable_sources(root, catalog):
     spec = importlib.util.spec_from_file_location("ui_pack_layout_literals", ROOT / "tools/portable_layouts.py")
     literals = importlib.util.module_from_spec(spec)
@@ -95,6 +128,7 @@ def _portable_sources(root, catalog):
     virtual = re.compile(r"lib/layouts/windows/[0-9a-f]{24}\.lua\Z")
     for skin in catalog["skins"]:
         folder = root / "layouts" / skin["id"]
+        entries.update(_hud_page(root, skin["id"], folder, inventory, literals))
         index_path = _owned(root, folder / "index.lua")
         files = [index_path, *sorted((folder / "buckets").glob("*.lua"))]
         own = {}

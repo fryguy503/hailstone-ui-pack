@@ -65,12 +65,14 @@ class PackageTests(unittest.TestCase):
                 self.assertGreater(sum("/lib/layouts/buckets/" in n for n in z.namelist()), 0)
                 inventory = json.loads((ROOT / "assets/manifest.json").read_text(encoding="utf-8"))
                 expected_images = {"ui/default/assets/" + name for name in inventory["assets"]}
+                expected_images.update(f"ui/{path.stem}/assets/" + hashlib.sha256(path.read_bytes()).hexdigest() + ".png"
+                                       for path in (ROOT / "assets/pages").glob("*.png"))
                 self.assertTrue(expected_images, "the portable release must include its UI artwork")
                 self.assertEqual({name for name in z.namelist() if name.endswith(".png")}, expected_images)
                 notices = {"ui/default/THIRD_PARTY_NOTICES.md",
                            "ui/default/licenses/Nemesis-GPL-2.0.txt"}
                 self.assertTrue(all(n == "LICENSE" or n in notices or n.endswith(("/ui.ini", ".lua"))
-                                    or n.startswith("ui/default/assets/") and n.endswith(".png")
+                                    or n in expected_images
                                     for n in z.namelist()))
                 self.assertFalse(any("/compiled/" in n or n.startswith("ui-data/") for n in z.namelist()))
                 self.assertLessEqual(len(z.namelist()), 4096)

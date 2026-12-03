@@ -1903,6 +1903,31 @@ run("content-addressed artwork reacquires a live handle and falls back on misses
   check(R.Animation(I,"Sheet",box));equal(S.draws[4][1],"edited");equal(reads,3)
   api.assets.InterfaceImageByHash=nil
 end)
+run("HUD artwork pages reacquire the correct texture and crop when a lease changes",function()
+  local sheet="assets/"..string.rep("1",64)..".png"
+  local page="assets/"..string.rep("2",64)..".png"
+  local index={skin="test",version=2,portable=1,windows={},images={Atlas={interface_path=sheet}},
+    animations={Icon={frames={{image="Atlas",rect={x=1,y=2,w=5,h=4}}}}}}
+  local definition={skin="test",path=page,w=20,h=16,cells={[sheet]={2,3,8,8}}}
+  files={["lib/layouts/index.lua"]=index,["lib/layouts/hud-page.lua"]=definition};parentFiles={}
+  local function fresh(id)return R.New({id=id,source="test",index="lib/layouts/index.lua"})end
+  local I=fresh("test-hud-page")
+  S.interfaceImages={[sheet]={"original",8,8},[page]={"packed",20,16}}
+  local function sample(instance,handle,u,v,r,b)
+    check(R.Animation(instance,"Icon",box))
+    local q=S.draws[#S.draws];equal(q[1],handle);equal(q[6],u);equal(q[7],v);equal(q[8],r);equal(q[9],b)
+  end
+  sample(I,"packed",3/20,5/16,8/20,9/16)
+  S.frame=S.frame+1;S.interfaceImages[page]={"wrong dimensions",19,16}
+  sample(I,"original",1/8,2/8,6/8,6/8)
+  S.frame=S.frame+1;S.interfaceImages[page]={"new handle",20,16}
+  sample(I,"new handle",3/20,5/16,8/20,9/16)
+  api.assets.InterfaceImageByHash=function(path)equal(path,sheet);return "by hash",8,8 end
+  sample(fresh("test-hud-hash"),"by hash",1/8,2/8,6/8,6/8)
+  api.assets.InterfaceImageByHash=nil
+  definition.cells[sheet][1]=15
+  sample(fresh("test-invalid-page"),"original",1/8,2/8,6/8,6/8)
+end)
 run("packaged frame instructions keep tint animation and texture live",function()
   S.bundled=true
   local atlas="assets/"..string.rep("c",64)..".png"
