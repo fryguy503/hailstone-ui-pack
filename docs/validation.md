@@ -10,8 +10,20 @@ or private `ui-data/` setup. No XML renderer is shipped or used.
 skin renders a populated HUD and an open inventory at 1920×1080 with 100% HUD
 scale and at 1280×720 with 125% scale. Default, Duxa, Nemesis and Vert also
 render changing party and target values and a 75% inventory. Each comparison
-validates the selected interface, captured RGB pixels and clipped, textured
-triangles. The offline benchmark measures Lua time and allocation per repaint
+validates the selected interface, captured RGB pixels, clipped textured triangles,
+and each drawn spell icon's square rectangle, sheet and UV crop. The fixture must
+emit `capture.png`, `visible-stream.txt` and `icons.csv` per capture.
+
+When a skin combines source textures on a HUD page, the comparison reads the page
+descriptor and PNG from the installed profile. It verifies each cell's original
+RGBA digest, checks the standalone texture identity and converts both sets of
+UVs back to source texels. Draw order, vertices, colors, clip rectangles and
+icon records must still match. The UV tolerance is less than 0.00035 source
+texels. RGB rounding can differ by one level within the clipped screen bounds of
+a remapped triangle. Comparisons with no remapped triangles require identical
+RGB pixels. The summary records the largest RGB and source-UV differences.
+
+The offline benchmark measures Lua time and allocation per repaint
 against Modern, with extra trials for those four skins and sparse and closed HUDs.
 The local QA replay bundle supplies the client-matched fixture and the two
 reference profiles. Run its `Run-UI-Pack-Checks.ps1` to reproduce both matrices.
