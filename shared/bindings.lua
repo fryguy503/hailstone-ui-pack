@@ -52,7 +52,10 @@ local hudUnderlays={
   PlayerWindow="A_AttackIndicatorAnim",TargetWindow="A_TargetBoxStaticAnim",
   GroupWindow=false,ExtendedTargetWnd=false,BuffWindow=false,ShortDurationBuffWindow=false,
   CastSpellWnd=false,InventoryWindow=false,
+  BreathWindow=false,CastingWindow=false,AggroMeterWnd=false,
 }
+-- Chat only owns visibility and close in the host's stock window model.
+for slot=1,32 do hudUnderlays["Chat"..slot]=false end
 for bar=1,10 do hudUnderlays[bar==1 and "HotButtonWnd" or "HotButtonWnd"..bar]=false end
 function B.UnderlayPrefix(screen) return hudUnderlays[screen] end
 function B.HotTarget(screen,node)
@@ -68,11 +71,27 @@ function B.HotTarget(screen,node)
   end
 end
 
+-- Supports checks the registered method and the current facade entry. Its
+-- answer for a concrete function stays valid until either is replaced.
+-- A missing method or a dynamic lookup still needs a live check.
+local services={}
 function B.Function(module, member)
   local t = API[module]
   if not t then return nil end
-  if API.Supports and not API.Supports(module, member) then return nil end
-  return type(t[member]) == "function" and t[member] or nil
+  local supports,method=API.Supports,rawget(t,member)
+  if method==nil then
+    if supports and not supports(module,member) then return nil end
+    return type(t[member])=="function" and t[member] or nil
+  end
+  if type(method)~="function" then return nil end
+  if not supports then return method end
+  local entries=services[module]
+  local cached=entries and entries[member]
+  if cached and cached.module==t and cached.method==method and cached.supports==supports then return method end
+  if not supports(module,member) then return nil end
+  if not entries then entries={};services[module]=entries end
+  entries[member]={module=t,method=method,supports=supports}
+  return method
 end
 
 function B.Call(module, member, ...)
@@ -231,9 +250,11 @@ end
 -- These resolve presentation templates only. Host calls always keep the actual instance name.
 function B.Template(screen)
   if screen:match("^Chat%d+$") then return "ChatWindow" end
-  if screen:match("^Bag%d+$") then return "ContainerWindow" end
   if screen:match("^ItemDisplayWindow#?%d+$") then return "ItemDisplayWindow" end
   if screen:match("^HotButtonWnd%d+$") then return "HotButtonWnd" end
+  local models=rawget(_G,"hailstone_skin_model_presenters")
+  if models and models.Template then return models.Template(screen) or screen end
+  if screen:match("^Bag%d+$") then return "ContainerWindow" end
   return screen
 end
 

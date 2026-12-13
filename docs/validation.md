@@ -4,6 +4,167 @@ The normal addon ships all twenty Lua layout sets. Startup uses its installed
 `lib/layouts/` modules and approved Default inheritance, without a local compiler
 or private `ui-data/` setup. No XML renderer is shipped or used.
 
+## Version 0.2.0
+
+Preview 17 was the internal test build for 0.2.0. The public release has
+the same Lua files, layouts and artwork. Only the third-party notice inside
+the package changed to name the stable Nemesis source archive.
+
+The add-on and the test client are separate changes. The client patch on
+`bd477bfc` allows reuse of stable child artwork, gauges, capability queries
+and idle cooldowns. The pack uses frame-local memoization, shared read
+tracking, window appearance and scheduled animation frames when available.
+Older clients retain their existing paths. Installing the add-on alone
+does not upgrade Hailstone.
+
+### HUD cost
+
+The table shows milliseconds of Lua UI CPU time in an offline Windows
+Release build at 1920 × 1080, scale 1. Each cell gives the median and
+95th percentile across 360 repaints after 60 warm-up frames. The fixture
+serialized samples on one logical processor. Modern was measured before
+and after each group. The table gives the range of those two controls.
+The populated HUD included a group, spell gems, effects and 20 extended
+targets. The changing scenario updated health every third repaint and
+periodically switched targets. This measures UI work, excluding world
+rendering, input latency and loading.
+
+| Client and interface | Populated HUD p50 / p95 | Changing HUD p50 / p95 |
+| --- | ---: | ---: |
+| Bastion `a6282543` Modern | 0.192–0.220 / 0.275–0.401 | 0.646–0.701 / 1.387–1.429 |
+| Bastion Preview 16 Default | 2.362 / 2.837 | 2.361 / 2.845 |
+| Bastion Preview 17 Default | 1.423 / 2.033 | 1.848 / 3.150 |
+| Bastion Preview 17 Duxa | 1.945 / 2.194 | 2.013 / 3.383 |
+| Bastion Preview 17 Nemesis | 2.048 / 2.375 | 2.026 / 2.908 |
+| Bastion Preview 17 Vert | 1.759 / 1.993 | 1.868 / 3.024 |
+| Unmodified `bd477bfc` Modern | 0.194–0.197 / 0.260–0.272 | 0.655–0.705 / 1.388–1.607 |
+| Unmodified Preview 16 Default | 2.482 / 3.451 | 2.430 / 3.593 |
+| Unmodified Preview 17 Default | 1.417 / 1.742 | 1.539 / 2.763 |
+| Unmodified Preview 17 Duxa | 1.968 / 2.210 | 2.183 / 3.591 |
+| Unmodified Preview 17 Nemesis | 1.961 / 2.185 | 2.190 / 3.340 |
+| Unmodified Preview 17 Vert | 1.799 / 2.049 | 2.396 / 3.874 |
+| Patched client Modern | 0.143 / 0.235–0.276 | 0.676–0.692 / 1.424–1.428 |
+| Patched client Preview 16 Default | 2.385 / 2.679 | 2.385 / 3.201 |
+| Patched client Preview 17 Default | 0.174 / 0.256 | 0.255 / 2.747 |
+| Patched client Preview 17 Duxa | 0.162 / 0.245 | 0.218 / 3.358 |
+| Patched client Preview 17 Nemesis | 0.169 / 0.218 | 0.224 / 2.945 |
+| Patched client Preview 17 Vert | 0.168 / 0.233 | 0.229 / 2.928 |
+
+On the same Bastion build the add-on reduced Default's steady median by
+40%. Its changing HUD p95 rose from 2.845 to 3.150 ms. Compare each
+client with its own Modern control. Bastion uses a different revision.
+
+The unmodified and patched upstream controls used the same fixture and
+engine objects except for the Lua bridge, rebuilt from `bd477bfc` for
+the unmodified control. With Preview 17 installed, patching the bridge
+reduced Default's steady median from 1.417 to 0.174 ms. Its changing HUD
+p95 barely moved, from 2.763 to 2.747 ms. This is still well above Modern.
+
+On the patched client the four settled layouts each allocated about 144
+Lua bytes per repaint against Modern's 240. During changes, simultaneous
+window redraws still cost more at p95. Target effects that change the
+window height trigger another layout solve. Changing-scene allocation
+ranged from 279 to 2,229 bytes per repaint against Modern's 850.
+In the separate 20-skin sweep, active timer gauges kept windows drawing
+in Drakah, Graphite, Lodidodi and Lords. Results for one skin or an
+unchanged frame do not predict combat performance for the full catalog.
+
+In the changing Default scene on the patched client, the per-window p95
+was 0.530 ms for Target, 0.341 for Group, 0.331 for Extended Target and
+0.289 for Buffs. These percentiles describe different samples and cannot
+be added. Shared health and game updates invalidate multiple windows
+together, even when the median repaint can reuse their previous draws.
+
+### Vulkan draw cost
+
+An offscreen test drew a fixed populated HUD list 240 times after 80
+warm-ups on each GPU at 1920 × 1080. The six measured skins were Default,
+Duxa, Nemesis, Vert, Graphite and Lodidodi. The test used stand-in textures
+and ran alongside other offline checks. It excludes world rendering,
+asset uploads and presentation. Each cell is in milliseconds.
+
+| GPU | Modern p50 / p95 | Default p50 / p95 | Six skins, p50 range |
+| --- | ---: | ---: | ---: |
+| Radeon RX 9070 XT | 0.0347 / 0.0355 | 0.0614 / 0.0621 | 0.0614–0.1699 |
+| GeForce RTX 3070 | 0.0389 / 0.1321 | 0.0256 / 0.0276 | 0.0154–0.0481 |
+
+Default issued 286 draws across 18 textures. Modern issued 122 across
+eight. These timings apply only to the captured batch and devices.
+
+### Classic references
+
+Eighteen classic-client captures were paired with independent Hailstone
+inventory renders. The highlighted load-window entries identify the skins.
+The entry labelled Nemesis was compared with Nemesis-stock. PO2 Alternate
+and QQ Custom have only Hailstone captures. Saved window positions, items,
+class, backdrop and opacity differ between the two clients.
+
+The comparison used original-scale luminance edges. First align each outer
+frame. Then find the best integer translation for the group of slot borders,
+the upper controls and the lower controls independently. The slot mask uses
+four-pixel edge bands to reduce the effect of different item icons. This
+compares each grid as a group. It cannot establish exact equality for an
+individual cell, a glyph or a complete frame.
+
+The first pass found a four-pixel horizontal and two-pixel vertical slot
+offset on twelve skins. AYA, Duxa and Vert needed two pixels on each axis.
+Lodidodi and QQ UI needed just the vertical correction. Graphite has a
+nested panel with its own border and right anchors. Its gear needed to move
+eight pixels left and six down. Default, Vert and WoW also had a 25-pixel
+offset on the bottom controls. The source XML for those three skins does
+not include the runtime Find Item action shown in the references.
+
+On the corrected build all 18 grids, upper control groups and lower control
+groups had a best translation of (0, 0) relative to the outer frame. The
+median normalized correlation of the slot edges at that position rose from
+−0.052 to 0.709 during the inset correction. This is a placement diagnostic,
+not a percentage of matching pixels. Of 594 traced rectangles, 591 moved
+as predicted. The other three are supplemental slots in QQ UI. The fixture
+also opened Advanced Inventory through the new Find Item action in each
+of the three affected skins.
+
+The first hotbar has a separate placement test. The parent layout had
+overridden the horizontal template and displaced the buttons four pixels
+on each axis. The regression measures all twelve rectangles in Default's
+single row and Delta's eleven-plus-one arrangement. The first button starts
+at (9, 9) and (11, 11) respectively. Saved sizes vary between captures.
+
+### Coverage and outstanding checks
+
+- The local conversion audit matched 3,281 effective windows across
+  573 layout files and checked 457 artwork files. Twelve artwork paths
+  remain unresolved across AYA, Default Old, Delta, Duxa, Graphite and
+  Vert. Compatible shared images are tracked separately.
+- All 88 Hailstone draw comparisons matched in pixels, triangle order,
+  clipping and icon rectangles. These covered the HUD and inventory in
+  every skin at 1920 × 1080 (100%) and 1280 × 720 (125%), plus four
+  changing HUDs and four 1600 × 900 inventories (75%). Delta and WoW
+  initially differed when simulated time advanced ahead of the native
+  redraw deadlines. Both matched with paced animation frames.
+- The offline fixture uses simulated player state, a CPU font and texture
+  adapter and local artwork. Comparing a forced draw with a cached draw
+  tests consistency inside Hailstone. [Classic screenshot acceptance](acceptance.md#comparing-classic-client-captures)
+  requires matching state in both clients. Font metrics, focus opacity,
+  the missing character preview and source clipping need separate review.
+  Full visual identity has not been demonstrated.
+- The input fixture retained all 64 expected actions and targets on
+  Default, Duxa, Nemesis and Vert. Pointer positions moved with the frame
+  insets and Vert's song icon. The model tests covered all 2,400 hotbar
+  actions across 200 bars, including 2,392 authored controls and eight
+  supplementary actions on QQ UI, 400 Delta bag cells and 101 embedded
+  inventory bindings. Five QQ UI cells remain fully outside their
+  authored hotbar clip. The tests do not establish
+  live item movement or physical controller behavior.
+- The native installer verified 1,236 files and 20 interface roots on a
+  fresh profile, upgrade from Preview 16 and reinstall. The saved layout
+  fixture survived both updates. See [client restrictions](interfaces.md#client-restrictions)
+  for the controls that require the built-in interface.
+- The installed client fixture selected the Modern layout for Inventory,
+  Player, Group, Target, Extended Target, Hotbar 1, Buffs, Songs, Spell
+  Gems and Chat 1 on all twenty skins. All 200 choices reached the Modern
+  path. Breath kept its skin presentation. This verifies routing, not
+  every gesture or the availability of built-in-only editors.
+
 ## Preview 16
 
 Preview 16 uses the original scalar Player property readers on every client.

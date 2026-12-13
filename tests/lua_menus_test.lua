@@ -69,7 +69,7 @@ local function fixture(nested)
     UI.window("Unrelated callback",foreign)
     return "loaded",nil,29
   end
-  return state,context,UI,source,registrar,originalFill
+  return state,context,UI,source,registrar,originalFill,environment
 end
 
 run("scoped registration preserves names arguments ownership and results",function()
@@ -149,5 +149,104 @@ run("nested import errors restore marker and registrar and permit retry",functio
   packEqual(table.pack(source()),table.pack("loaded",nil,29))
   check(S.registrations["EQ Menu"]);equal(UI.window,registrar);equal(C.menuImporting,nil)
 end)
+
+run("Modern bar controls use live owners, preserve locks, and never start a binding draft",function()
+  local _,context,UI,source,_,_,env=fixture(true)
+  source()
+  local depth,menus,click,locked,index,reported=0,0,nil,false,10,nil
+  UI.BeginMenu=function()depth=depth+1;menus=menus+1;return true end
+  UI.EndMenu=function()depth=depth-1;check(depth>=0)end
+  UI.MenuItem=function(label)return label==click end
+  UI.SetNextItemWidth=function(w)check(w>0)end
+  UI.SliderInt=function(label,value,lo,hi)
+    check(value>=lo and value<=hi)
+    if label==click then return value==hi and lo or hi,true end
+    return value,false
+  end
+  UI.TextDisabled=function(text)reported=text end
+  context.hotbarMenu("HotButtonWnd");equal(menus,0) -- older client
+  local bar={count=12,gap=4,scale=100,spinner=true,keys=false,grid=true,actionText=false}
+  local globals={rangeCue="None"}
+  local state={bar=function(n)equal(n,index);return bar end,
+    hardLocked=function(n)equal(n,index);return locked end,
+    update=function(n,key,v)equal(n,index);bar[key]=v end,
+    settings=function()return globals end,setGlobal=function(k,v)globals[k]=v end,
+    rangeCues={"None","Tint button"}}
+  env.modernHotbarManagerState=state
+  local stock={}
+  local writes=0
+  local api={
+    SetSetting=function(n,key,v)equal(n,index);stock[key]=v;return true end,
+    Paging=function(n)
+      equal(n,index);return {defaultPage=3,shiftPage=0,ctrlPage=1,altPage=2,combatPage=3,petPage=4}
+    end,
+    SetPaging=function(n,rules)
+      equal(n,index);equal(rules.defaultPage,3);equal(rules.shiftPage,10);equal(rules.ctrlPage,1)
+      equal(rules.altPage,2);equal(rules.combatPage,3);equal(rules.petPage,4)
+      writes=writes+1;return "Unable to save"
+    end,
+    Bindings=function()error("Binding drafts are unavailable to this interface")end,
+    FlushLayout=function()error("A live option must not force a layout flush")end,
+  }
+  env.hs.UI.hotbars=api
+  context.hotbarMenu("PlayerWindow");context.hotbarMenu("HotButtonWnd11");equal(menus,0)
+  local function draw(label)
+    click=label
+    context.hotbarMenu(index==1 and "HotButtonWnd" or "HotButtonWnd"..index)
+    equal(depth,0)
+  end
+  state.mode="place";draw("Visible buttons");equal(menus,0);state.mode=nil
+  locked=true
+  draw("Visible buttons");equal(bar.count,12)
+  draw("Button size (%)");equal(next(stock),nil)
+  draw("Key labels");equal(stock.ShowKeyMap,true)
+  locked=false
+  draw("Button size (%)");equal(stock.PercentSize,175)
+  draw("Page buttons");equal(stock.ShowSpinner,false)
+  draw("Visible buttons");equal(bar.count,1)
+  draw("Button spacing");equal(bar.gap,16)
+  draw("Action names");equal(bar.actionText,true)
+  draw("Tint button");equal(globals.rangeCue,"Tint button")
+  equal(writes,0);draw("Shift");equal(writes,1);equal(reported,"Unable to save")
+  index=1;env.hs.UI.hotbars={}
+  draw("Show empty buttons");equal(bar.grid,false);equal(writes,1)
+end)
+
+if arg[1] then
+  run("the installed Modern state and layout consume live edits for the selected bar",function()
+    local _,context,UI,source,_,_,env=fixture(false)
+    source()
+    local settings,revision,click={},0,nil
+    UI.GetSetting=function(k,default)return settings[k] or default end
+    UI.SetSetting=function(k,v)settings[k]=v;revision=revision+1;return true end
+    UI.BeginMenu=function()return true end
+    UI.MenuItem=function(label)return label==click end
+    UI.SliderInt=function(label,value)
+      if label==click then return 5,true end
+      return value,false
+    end
+    UI.SetNextItemWidth=function()end;UI.EndMenu=function()end
+    local api=env.hs.UI
+    api.settings={UiIni=function()return nil end}
+    api.windows={Shown=function()return true end}
+    api.hotbars={Setting=function()return nil end,SettingsRevision=function()return revision end}
+    env.dofile=function(path)
+      return assert(load(arg[1].."/"..path,"t",env))()
+    end
+    local manager=env.dofile("lib/hotbar_manager_state.lua")
+    local layout=env.dofile("lib/hotbar_layout.lua")
+    equal(manager.bar(3).count,12)
+    for _,name in ipairs({"Visible buttons","Action names","Reverse rows","Tint button"}) do
+      click=name
+      context.hotbarMenu(layout.window(3))
+    end
+    local bar=manager.bar(3)
+    equal(bar.count,5);equal(bar.actionText,true);equal(bar.flipRows,true)
+    equal(layout.geometry(bar,bar.count,1,1920,1080).count,5)
+    equal(manager.settings().rangeCue,"Tint button")
+    equal(manager.mode,nil);equal(manager.bar(2).count,12)
+    equal(settings["hud.hotbar.3.count"],"5")
+  end)
+end
 
 print(string.format("Lua menus: %d cases, %d assertions passed",cases,assertions))

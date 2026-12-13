@@ -45,7 +45,17 @@ def write_csv(path, rows):
         writer.writerows(rows)
 
 
-def paint(args, profile, folder, skin, scene, frames, size=(1920, 1080), scale=1, capture=False):
+def check_replay(output, replay, log):
+    # Closed windows are kept too. Require a callback from the populated HUD.
+    kept = re.findall(r"^KEPT (.+) ([1-9]\d*)$", output, re.M)
+    if replay and not any(name in {"Player", "Group", "Hotbuttons", "Buffs", "Spell Gems",
+                                   "Extended Target", "Chat 1", "Target", "Songs"} for name, _ in kept):
+        raise RuntimeError(f"No HUD window replay reported by the fixture: {log}")
+    if not replay and kept:
+        raise RuntimeError(f"Forced redraw unexpectedly reused a window: {log}")
+
+
+def paint(args, profile, folder, skin, scene, frames, size=(1920, 1080), scale=1, capture=False, *, replay=None):
     folder.mkdir(parents=True, exist_ok=False)
     modern = skin == "modern"
     end = args.output / ("verify-modern.lua" if modern else "verify-pack.lua")
@@ -55,6 +65,10 @@ def paint(args, profile, folder, skin, scene, frames, size=(1920, 1080), scale=1
     command = [args.fixture, profile, args.builtins, args.game, folder, "modern" if modern else f"addon.ui-pack.{skin}",
                scene, str(frames), "matrix", "-", setup, "*" if capture else "-", end]
     env = dict(os.environ, UI_PACK_QA_WIDTH=str(size[0]), UI_PACK_QA_HEIGHT=str(size[1]))
+    if replay is not None:
+        env.pop("PACK_REPLAY", None)
+        if replay:
+            env["PACK_REPLAY"] = "1"
     if args.timing_workers > 1 and not capture:
         env["UI_PACK_QA_TIMING_GATE"] = "1"
     log = folder / "run.log"
@@ -66,6 +80,8 @@ def paint(args, profile, folder, skin, scene, frames, size=(1920, 1080), scale=1
         raise RuntimeError(f"{skin} {scene} failed. See {log}")
     if args.timing_workers > 1 and not capture and "TIMING serialized core mask " not in output:
         raise RuntimeError(f"Fixture does not support serialized timing on a reserved core: {log}")
+    if replay is not None:
+        check_replay(output, replay, log)
     stats = next(line for line in output.splitlines() if line.startswith("RESULT ")).split()
     return {key: float(stats[stats.index(key) + 1]) for key in METRICS}
 
@@ -154,8 +170,11 @@ def source_coordinates(profile, skin, token, points):
 def compare_triangles(reference, candidate, skin, old, new):
     remapped = []
     maximum_error = 0.0
+    triangles = 0
     with (old/"visible-stream.txt").open(encoding="utf-8") as before, (new/"visible-stream.txt").open(encoding="utf-8") as after:
         for a, b in zip_longest(before, after):
+            if a and a.startswith("TRI "):
+                triangles += 1
             if a == b:
                 continue
             if not a or not b or not a.startswith("TRI ") or not b.startswith("TRI "):
@@ -188,6 +207,8 @@ def compare_triangles(reference, candidate, skin, old, new):
             x0, y0, x1, y1 = map(float.fromhex, left[2:])
             remapped.append((math.floor(max(x0, min(xs))), math.floor(max(y0, min(ys))),
                              math.ceil(min(x1, max(xs))), math.ceil(min(y1, max(ys)))))
+    if not triangles:
+        raise ValueError("No visible triangles captured")
     return remapped, maximum_error
 
 
@@ -219,10 +240,11 @@ def compare_captures(reference, candidate, skin, old, new, size):
             records = csv.DictReader(file)
             if records.fieldnames != ["window", "sheet", "x", "y", "w", "h", "u0", "v0", "u1", "v1"]:
                 raise ValueError(f"Invalid spell icon capture in {new}")
+            icons = False
             for icon in records:
                 w, h = float(icon["w"]), float(icon["h"])
-                if not (w > 0 and h > 0 and abs(w - h) <= 0.001):
-                    icons = False
+                icons = w > 0 and h > 0 and abs(w - h) <= 0.001
+                if not icons:
                     break
     return dict(pixels=pixels, geometry=not error, icons=icons, max_rgb_difference=peak,
                 remapped_triangles=len(rectangles), max_source_texel_error=epsilon,
@@ -234,7 +256,8 @@ def compare(args, case):
     name = f"{skin}_{scene}_{size[0]}x{size[1]}_{scale:g}"
     folder = args.output / name
     for label, data in (("reference", args.reference), ("candidate", args.candidate)):
-        paint(args, data, folder / label, skin, scene, 12, size, scale, capture=True)
+        paint(args, data, folder / label, skin, scene, 12, size, scale, capture=True,
+              replay=args.mode == "replay" and label == "candidate")
     row = dict(skin=skin, scene=scene, width=size[0], height=size[1], hud_scale=scale,
                **compare_captures(args.reference, args.candidate, skin, folder/"reference", folder/"candidate", size),
                image=f"{name}/candidate/capture.png")
@@ -287,7 +310,8 @@ def performance(args, skins):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("appearance", "performance"))
+    parser.add_argument("mode", choices=("appearance", "replay", "performance"),
+                        help="replay compares the candidate's forced redraw with cached HUD draws")
     for name in ("fixture", "candidate", "builtins", "game", "output"):
         parser.add_argument("--" + name, type=Path, required=True)
     parser.add_argument("--catalog", type=Path, default=Path(__file__).resolve().parents[1] / "skins.json")
@@ -300,6 +324,10 @@ def main():
     args = parser.parse_args()
     if args.mode == "appearance" and args.reference is None:
         parser.error("appearance requires --reference")
+    if args.mode == "replay":
+        if args.reference or args.prior:
+            parser.error("replay uses the same installed --candidate for both draws")
+        args.reference = args.candidate
     if min(args.frames, args.jobs, args.timing_workers) < 1:
         parser.error("frame and worker counts must be positive")
     ids = [skin["id"].lower() for skin in json.loads(args.catalog.read_text(encoding="utf-8"))["skins"]]
@@ -309,7 +337,7 @@ def main():
     args.output.mkdir(parents=True, exist_ok=False)
     (args.output / "verify-pack.lua").write_text(VERIFY_PACK, encoding="utf-8")
     (args.output / "verify-modern.lua").write_text(VERIFY_MODERN, encoding="utf-8")
-    return 0 if (appearance if args.mode == "appearance" else performance)(args, skins) else 1
+    return 0 if (performance if args.mode == "performance" else appearance)(args, skins) else 1
 
 
 if __name__ == "__main__":

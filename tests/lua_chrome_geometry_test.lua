@@ -89,17 +89,33 @@ end)
 run("source title and border flags control client insets",function()
  local I=fixture();local p={art={drawTemplate="Window"},fields={Style_Titlebar=true,Style_Border=true,Style_Closebox=true}}
  local m=R.ChromeInsets(p,I,2)
- equal(m.left,10);equal(m.right,10);equal(m.top,36);equal(m.bottom,10);equal(m.titleHeight,36)
- equal(m.close.width,20);equal(m.close.height,20);equal(m.close.right,20);equal(m.close.top,8)
+ equal(m.left,10);equal(m.right,10);equal(m.top,42);equal(m.bottom,10);equal(m.titleHeight,36)
+ equal(m.close.width,20);equal(m.close.height,20);equal(m.close.right,24);equal(m.close.top,8)
  p.fields.Style_Titlebar=false;m=R.ChromeInsets(p,I,1);equal(m.top,3);equal(m.titleHeight,0);equal(m.close,nil)
  p.fields.Style_Border=false;m=R.ChromeInsets(p,I,1);equal(m.left,0);equal(m.right,0);equal(m.top,0);equal(m.bottom,0)
 end)
 run("one complete source frame paints before reserved title content",function()
  local I=fixture();local p={art={drawTemplate="Window"},fields={Style_Titlebar=true,Style_Border=true,Style_Closebox=true}}
  local m=R.WindowChrome(p,"A source title",box,I,{closeHovered=true,closePressed=true})
- equal(m.top,18);equal(#texts,1);drawn("closePH");noDraw("close");equal(fills,0)
- bounds("titleL",100,200,12,18);bounds("closePH",280,204,10,10)
- equal(texts[1][2],203);equal(clipHistory[#clipHistory][1],112);equal(clipHistory[#clipHistory][3],270)
+ equal(m.top,21);equal(#texts,1);drawn("closePH");noDraw("close");equal(fills,0)
+ bounds("titleL",105,203,12,18);bounds("closePH",278,204,10,10)
+ equal(texts[1][2],206);equal(clipHistory[#clipHistory][1],117);equal(clipHistory[#clipHistory][3],265)
+end)
+run("source inventory title and backdrop use the inner frame and crop partial tiles",function()
+ local I,index=fixture()
+ index.templates.Window.fields.Background="tiles"
+ index.images.tiles={path="tiles",width=512,height=512}
+ local p={item="InventoryWindow",text="Skin caption",fields={Style_Titlebar=true}}
+ R.WindowChrome(p,"Inventory",{x=0,y=0,w=650,h=602,s=1},I)
+ equal(texts[1][7],"Skin caption")
+ bounds("tiles",5,21,512,512)
+ local last=draws[4]
+ equal(last.name,"tiles");equal(last.x,517);equal(last.y,533)
+ equal(last.w,128);equal(last.h,64);equal(last.uv[3],0.25);equal(last.uv[4],0.125)
+ reset()
+ R.WindowChrome(p,"Inventory",{x=0,y=0,w=650,h=602,s=2},I)
+ bounds("tiles",10,42,630,550)
+ equal(draws[1].uv[3],630/1024);equal(draws[1].uv[4],550/1024)
 end)
 run("NoTitle source never receives synthetic caption close or title pixels",function()
  local I=fixture();local p={art={drawTemplate="Window"},fields={Style_Titlebar=false,Style_Closebox=true}}
@@ -111,17 +127,17 @@ run("scaled caption keeps its selected font instead of shrinking to strip pixels
  local calc=ui.CalcTextSize;ui.CalcTextSize=function(text)return #text*3.5,6 end
  R.WindowChrome(p,"Scaled",{x=0,y=0,w=100,h=70,s=0.5},I)
  ui.CalcTextSize=calc
- equal(texts[1][2],1.5);equal(texts[1][8],nil)
+ equal(texts[1][2],3);equal(texts[1][8],nil)
 end)
 run("short ornamental title strips reserve readable source font without stretching art",function()
  local I,index,_,art=fixture()
  index.templates.Title.fields={Left=art("shortL",14,7),Middle=art("shortM",6,7),Right=art("shortR",12,7)}
  local p={font=3,fields={Style_Titlebar=true,Style_Closebox=true}}
  local m=R.WindowChrome(p,"Readable source caption",box,I)
- equal(m.titleArtHeight,7);equal(m.titleHeight,17);equal(m.top,17);equal(m.titleFont,3)
- bounds("shortL",100,200,14,7);bounds("shortM",114,200,174,7);bounds("shortR",288,200,12,7)
+ equal(m.titleArtHeight,7);equal(m.titleHeight,17);equal(m.top,20);equal(m.titleFont,3)
+ bounds("shortL",105,203,14,7);bounds("shortM",119,203,164,7);bounds("shortR",283,203,12,7)
  equal(texts[1][8],nil,"caption uses selected font at its real current scale")
- equal(texts[1][2],202.5);equal(m.close.top,3.5)
+ equal(texts[1][2],205.5);equal(m.close.top,4)
  local large=R.ChromeInsets({font=6,fields={Style_Titlebar=true}},I,1)
  equal(large.titleHeight,24);equal(large.titleArtHeight,7)
  local scaled=R.ChromeInsets(p,I,1.5);equal(scaled.titleHeight,25.5);equal(scaled.titleArtHeight,10.5)

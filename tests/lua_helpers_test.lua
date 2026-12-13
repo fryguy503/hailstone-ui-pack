@@ -369,6 +369,7 @@ run("context rawget owns a plugin-local cache rather than the inherited root vie
   local plugin=contextEnvironment(root);equal(rawget(plugin,"hailstone_skin_context"),nil)
   equal(plugin.hailstone_skin_context,rootContext,"the inherited value is present")
   local pluginContext=module("shared/context.lua",plugin)
+  equal(rootContext.privateOwner,false);equal(pluginContext.privateOwner,true)
   check(pluginContext~=rootContext);check(pluginContext.instance~=rootContext.instance);equal(pluginContext.instance.owner,plugin)
   equal(rootContext.instance.owner,root);equal(rawget(plugin,"hailstone_skin_context"),pluginContext)
   pluginContext.paths.plugin=true;equal(rootContext.paths.plugin,nil)
@@ -429,7 +430,7 @@ end)
 run("standalone source status windows require session visibility plan and audited behavior",function()
   local S={registrations=0,shown={},plans={},compatible={},resolved={},calls={},shownCalls=0,callbacks={}}
   local instance={}
-  local context={instance=instance,renderer=strict({Resolve=function(screen,actual)
+  local context={instance=instance,paths={},renderer=strict({Resolve=function(screen,actual)
     equal(actual,instance);S.resolved[#S.resolved+1]=screen;return S.plans[screen]
   end,CanDraw=function(plan,actual,screen)equal(actual,instance);return S.compatible[screen]==true end},"renderer")}
   local hud=strict({Window=function(screen,title,opts,body)
@@ -440,7 +441,11 @@ run("standalone source status windows require session visibility plan and audite
   local window=function(name,callback)
     equal(name,"Skin status windows");S.registrations=S.registrations+1;S.callback=callback;S.callbacks[name]=callback
   end
-  local UI=strict({window=window},"ui")
+  local visible={}
+  local UI=strict({window=window,WindowUp=function(id,frames)
+    if id=="###modern.CastingWindow" then equal(frames,0) end
+    return visible[id]
+  end},"ui")
   local E=env({hs={UI=api},ui=UI,dofile=function(path)
     if path=="lib/pack_context.lua" then return context end
     equal(path,"lib/hud.lua");return hud
@@ -453,6 +458,15 @@ run("standalone source status windows require session visibility plan and audite
   S.shown.AggroMeterWnd=true;S.plans.CastingWindow=nil;S.plans.AggroMeterWnd={};S.compatible.AggroMeterWnd=false
   S.callback();equal(#S.calls,1,"missing/unverified graphs never open a blank replacement")
   S.compatible.AggroMeterWnd=true;S.callback();equal(#S.calls,2);equal(S.calls[2].screen,"AggroMeterWnd");equal(S.calls[2].opts.closable,true)
+  S.plans.CastingWindow={}
+  context.paths.PlayerWindow,context.paths.TargetWindow="modern","modern"
+  visible["###modern.PlayerWindow"],visible["###modern.TargetWindow"]=true,true
+  S.callback();equal(#S.calls,2,"avoid duplicate status bars if their Modern owners are drawn or kept")
+  visible["###modern.PlayerWindow"],visible["###modern.TargetWindow"]=false,false
+  visible["###modern.CastingWindow"]=true
+  S.callback();equal(#S.calls,3);equal(S.calls[3].screen,"AggroMeterWnd")
+  visible["###modern.CastingWindow"]=false
+  S.callback();equal(#S.calls,5);check(S.calls[4].opts.sourceOnly)
   local previous=S.callback;module("shared/source_windows.lua",E);equal(S.registrations,2,"registration replaces the same owner/name")
   check(S.callback~=previous);local count=0;for _ in pairs(S.callbacks)do count=count+1 end;equal(count,1)
   -- Host load_file removes callbacks owned by the reloaded entry, while globals
@@ -494,6 +508,152 @@ run("private HUD libraries defer independent reads, writes and iteration until u
   equal(first.depth,3)
   equal(second.depth,4)
   equal(context.importingHud,true)
+end)
+
+-- Exercise the real bridge against Modern's mutable options and dialog
+-- arguments. The two callbacks deliberately expose different semantics.
+local function modernFixture(settings,privateOwner)
+  local state={privateOwner=privateOwner,paths={},instance={},reads=0,plans=0,track=0,draws=0,hits=0,nativeX=0,menus={}}
+  local function nothing() end
+  local UI={GetIO=function()return {uiScale=1,width=1280,height=720}end,
+    PushClipRect=nothing,PopClipRect=nothing,SetWindowFontScale=nothing,
+    GetWindowPos=function()return 0,0 end,GetWindowSize=function()return 100,100 end,
+    IsItemHovered=nothing,IsItemActive=nothing,
+    GetSetting=function(k)state.reads=state.reads+1;return settings[k]end,
+    SetSetting=function(k,v)settings[k]=v end,MenuItem=function(k,on)
+      state.menus[k]=on==nil and "item" or on;return state.click==k
+    end}
+  local api={interfaces={},windows={
+    Shown=function()return state.hidden~=true end,
+    Show=function()error("A custom close must go through the model")end}}
+  local hud={T={Hit=function()state.hits=state.hits+1;return state.closeHit end,
+    Setting=UI.GetSetting,WindowColors=function(theme)return theme.colors end},
+    CloseX=function()state.nativeX=state.nativeX+1 end}
+  local function native(kind,screen,title,opts,body)
+    state.kind,state.options=kind,opts
+    local shown=not state.hidden
+    if opts.showOverride then shown=opts.showOverride(shown,false) end
+    if not shown then return end
+    local w,h=opts.size(1)
+    local managed=opts.managedSettings and kind=="Dialog" and opts.managedSettings(opts.key or screen)
+    body(0,0,w,h,1,managed,managed and managed.theme.colors)
+    if opts.onClose and kind=="Window" then hud.CloseX("##hudclose",0,0,12,opts.onClose) end
+    if opts.menu and state.popup and not opts.editorHandle then opts.menu("menu") end
+    if state.escape and opts.onClose then opts.onClose() end
+    return kind,nil,42
+  end
+  hud.Window=function(...)return native("Window",...)end
+  hud.Dialog=function(...)return native("Dialog",...)end
+  api.interfaces.LoadBase=function()return hud end
+  local plan={rect={w=200,h=80}}
+  local R={Resolve=function(screen)
+    state.plans=state.plans+1
+    if screen~="Future" then return plan end
+  end,TrackWindow=function()state.track=state.track+1 end,Chrome=nothing,
+    WindowChrome=function(_,_,_,_,chrome)state.closeVisible=chrome.close end,
+    ChromeInsets=function()return {left=1,right=1,top=1,bottom=1,titleHeight=1,
+      close={width=12,height=12,right=1,top=1}}end}
+  state.renderer=R
+  local source={Handles=function()return true end,CanDraw=function()return true end,
+    Draw=function()state.draws=state.draws+1;return true end,OpenTools=nothing,
+    Tools=function(_,_,body)if state.tools then body(0,0,300,100,1)end end}
+  local scope=env({ui=UI,hs={UI=api},dofile=function(path)
+    if path=="lib/pack_context.lua" then return state end
+    if path=="lib/pack_source_presenters.lua" then return source end
+    error("No other presenter")
+  end})
+  return module("shared/hud.lua",scope),state
+end
+run("Modern body toggles per window across reloads, menu calls and settings changes",function()
+  local settings={}
+  local hud,S=modernFixture(settings)
+  local menus,bodies=0,0
+  local function menu(tag)equal(tag,"menu");menus=menus+1 end
+  local opts={size=function()return 300,100 end,menu=menu}
+  local function body(_,_,w,h)equal(w,300);equal(h,100);bodies=bodies+1 end
+  S.popup,S.click=true,"Use Modern layout"
+  hud.Dialog("InventoryWindow","Inventory",opts,body)
+  equal(S.kind,"Window");equal(S.draws,1);equal(bodies,0);equal(menus,1)
+  equal(S.menus[S.click],false);equal(settings["hud.modernLayout.InventoryWindow"],"1")
+  hud,S=modernFixture(settings)
+  S.popup=true
+  local kind,middle,last=hud.Dialog("InventoryWindow","Inventory",opts,body)
+  equal(kind,"Dialog");equal(middle,nil);equal(last,42)
+  equal(S.options,opts);equal(opts.menu,menu);equal(S.menus["Use Modern layout"],true)
+  equal(S.plans,0);equal(S.track,0);equal(S.draws,0);equal(bodies,1);equal(menus,2)
+  hud.Dialog("Pack1","A bag",opts,body)
+  equal(S.kind,"Window");equal(S.draws,1);equal(bodies,1);equal(menus,3)
+  S.click="Use Modern layout"
+  hud.Dialog("InventoryWindow","Inventory",opts,body)
+  equal(S.kind,"Dialog");equal(settings["hud.modernLayout.InventoryWindow"],"")
+  S.click=nil
+  hud.Dialog("InventoryWindow","Inventory",opts,body)
+  equal(S.draws,2);equal(bodies,2);equal(menus,5)
+  settings["hud.modernLayout.InventoryWindow"]="1"
+  local problem={}
+  local ok,why=pcall(hud.Dialog,"InventoryWindow","Inventory",opts,function()error(problem,0)end)
+  equal(ok,false);equal(why,problem);equal(opts.menu,menu);equal(S.managedChrome,nil)
+  hud.Dialog("InventoryWindow","Inventory",opts,body);equal(bodies,3);equal(menus,6)
+  S.hidden=true
+  local reads=S.reads
+  hud.Dialog("InventoryWindow","Inventory",opts,body);equal(S.reads,reads);equal(bodies,3)
+end)
+run("managed settings and colors reach adapted dialogs and Client tools",function()
+  local hud,S=modernFixture({})
+  local values={theme={colors={}}}
+  local opts={size=function()return 300,100 end,key="Private",
+    managedSettings=function(key)equal(key,"Private");return values,77 end}
+  local count=0
+  local function body(_,_,_,_,_,settings,colors)
+    equal(settings,values);equal(colors,values.theme.colors);count=count+1
+  end
+  hud.Dialog("Future","Future",opts,body);equal(count,1)
+  S.tools=true
+  hud.Dialog("CombatAbilityWnd","Discipline",opts,body);equal(count,2);equal(S.draws,1)
+end)
+run("plugin extensions retain their own controls when using a supported screen name",function()
+  local hud,S=modernFixture({},true)
+  local draws=0
+  local function body(_,_,w,h)equal(w,345);equal(h,98);draws=draws+1 end
+  local opts={size=function()return 345,98 end}
+  hud.Window("ExtendedTargetWnd","Targets",opts,body)
+  hud.Dialog("AAWindow","Advancement",opts,body)
+  hud.Window("PetInfoWindow","Pet",opts,body)
+  equal(draws,3);equal(S.draws,0);equal(S.reads,0)
+end)
+run("the editor owns live and hidden bar previews; no source controls run",function()
+  local hud,S=modernFixture({})
+  local bodies=0
+  for n=1,10 do
+    local name=n==1 and "HotButtonWnd" or "HotButtonWnd"..n
+    S.hidden=n%2==0
+    local opts={editorHandle=true,size=function()return 321,123 end,showOverride=function()return true end}
+    hud.Window(name,name,opts,function(_,_,w,h)equal(w,321);equal(h,123);bodies=bodies+1 end)
+    equal(S.options,opts)
+  end
+  equal(bodies,10);equal(S.reads,0);equal(S.draws,0);equal(S.plans,0);equal(S.track,0)
+end)
+run("Escape and the source X run one bag action; server-only windows omit X and empty tools",function()
+  local hud,S=modernFixture({})
+  local closes=0
+  local opts={size=function()return 300,100 end,onClose=function()closes=closes+1 end}
+  local function body()error("Unexpected Modern body")end
+  S.escape=true
+  hud.Dialog("Pack1","Bag",opts,body)
+  equal(closes,1);equal(S.nativeX,0);equal(S.draws,1);equal(S.hits,1)
+  S.closeHit=true
+  hud.Dialog("Pack1","Bag",opts,body)
+  equal(closes,2);equal(S.nativeX,0);equal(S.draws,1);equal(S.hits,2)
+  S.popup=true
+  opts.closable=false
+  hud.Window("Chat2","Tell",opts,body)
+  equal(closes,3);equal(S.closeVisible,true);equal(S.nativeX,0)
+  opts.onClose,opts.sourceOnly=nil,true
+  S.menus={}
+  hud.Window("CastingWindow","Casting",opts,body)
+  equal(closes,3);equal(S.closeVisible,false);equal(S.hits,3)
+  equal(next(S.menus),nil);equal(S.draws,2)
+  hud.CloseX("##hudclose",0,0,12,opts.onClose);equal(S.nativeX,1)
 end)
 
 print(string.format("Lua helpers: %d cases, %d assertions passed",passed,assertions))

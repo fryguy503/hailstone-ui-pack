@@ -105,15 +105,24 @@ local function call(module,member,...)
   if type(fn)=="function" then return fn(...) end
   return nil
 end
+local bindings=context.renderer and context.renderer.Bindings
 local function has(module,member)
+  if bindings and bindings.Function then return bindings.Function(module,member)~=nil end
   return (not API.Supports or API.Supports(module,member)) and API[module] and type(API[module][member])=="function"
 end
 local function id(node)return tostring(node.name or node.item or "")end
+-- The host now names bags by their inventory/bank slot. Older hosts
+-- numbered the open bags. Only the template is shared between instances.
+local containers={WorldContainer=true}
+for prefix,count in pairs({Bag=36,Pack=10,BankPack=24,SharedBankPack=2}) do
+  for n=1,count do containers[prefix..n]=true end
+end
 local function family(screen)
   if contracts[screen] then return screen end
-  if screen:match("^Bag%d+$") or screen=="WorldContainer" then return "ContainerWindow" end
+  if containers[screen] then return "ContainerWindow" end
   if screen=="SpellDisplayWindow" or screen:match("^SpellDisplayWindow#%d+$") then return "SpellDisplayWindow" end
 end
+M.Template=family
 local function containerIdentity(screen,known)
   local name,count,combine,where,slot=call("inventory","BagInfo",screen)
   if not name or type(count)~="number" or count<1 then return nil end

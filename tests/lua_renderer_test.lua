@@ -196,6 +196,23 @@ run("exact geometry and explicit anchors",function()
   equal(r.x,116);equal(r.y,208);equal(r.w,260);equal(r.h,40)
 end)
 
+run("fixed control axes ignore stale offsets without disturbing stretch or unsized axes",function()
+  local f={AutoStretch=false}
+  local n=node("Button","Fixed",5,6,50,20,f)
+  n.anchors={rightToLeft=false,bottomToTop=false,left=8,right=12,top=4,bottom=9,
+    explicit={left=true,right=true,top=true,bottom=true}}
+  local function expect(x,y,w,h)
+    local r=R.Geometry(n,{x=100,y=200,w=300,h=160,s=2})
+    equal(r.x,x);equal(r.y,y);equal(r.w,w);equal(r.h,h)
+  end
+  expect(110,212,100,40)
+  f.AutoStretchHorizontal=true;expect(116,212,260,40)
+  f.AutoStretchHorizontal=false;f.AutoStretchVertical=true;expect(110,208,100,134)
+  f.AutoStretchVertical=false;f.AutoStretch=true;expect(116,208,260,134)
+  f.AutoStretch=false;n.rect.w=0;expect(116,212,260,40)
+  n.rect.w,n.rect.h=1,1;expect(116,208,260,134)
+end)
+
 run("retained flat groups preserve live visibility and underlay order",function()
   local I=fixture()
   local front=node("Button","Front",5,6,32,18)
@@ -401,6 +418,27 @@ run("atlas crop and animated frame",function()
   local I=fixture({version=2,windows={},images={atlas={path="uifiles/test/atlas.tga"}},animations={A={frames={{image="atlas",rect={x=16,y=8,w=16,h=8},duration=100},{image="atlas",rect={x=32,y=0,w=16,h=8},duration=100}},cycle=true}}})
   S.time=0.05;check(R.Animation(I,"A",box));equal(S.draws[1][6],0.25);equal(S.draws[1][7],0.25);equal(S.draws[1][8],0.5);equal(S.draws[1][9],0.5)
   S.frame=2;S.time=0.15;R.Animation(I,"A",box);equal(S.draws[2][6],0.5)
+end)
+run("shared sprites schedule each window at the next authored frame",function()
+  local I=fixture({version=2,portable=1,windows={},images={atlas={path="uifiles/test/atlas.tga"}},
+    animations={Cycle={cycle=true,frames={
+      {image="atlas",rect={x=0,y=0,w=16,h=16},duration=80},
+      {image="atlas",rect={x=16,y=0,w=16,h=16},duration=120}}}}})
+  local oldTime,oldFrame=ui.GetTime,ui.GetFrameCount
+  local deadlines={}
+  ui.GetFrameCount,ui.GetTime=function()error("frame stamp")end,function()error("volatile clock")end
+  ui.Clock=function()return S.time end
+  ui.RedrawIn=function(delay)deadlines[#deadlines+1]=delay end
+  ui.MemoFrame=function()return S.frame end
+  S.time=0.06
+  check(R.Animation(I,"Cycle",box));check(R.Animation(I,"Cycle",box))
+  equal(#deadlines,2);check(math.abs(deadlines[1]-.02)<1e-8);equal(deadlines[1],deadlines[2])
+  S.frame,S.time=11,.08
+  check(R.Animation(I,"Cycle",box));check(math.abs(deadlines[3]-.12)<1e-8)
+  equal(S.draws[3][6],.25,"a skipped Lua draw still selects the current frame")
+  check(R.Animation(I,"Cycle",box,nil,0));equal(#deadlines,3,"explicit sprite index has no clock")
+  ui.Clock,ui.RedrawIn,ui.MemoFrame=nil,nil,nil
+  ui.GetTime,ui.GetFrameCount=oldTime,oldFrame
 end)
 run("source nine-slice frame",function()
   local I=fixture({version=2,windows={},images={atlas={path="uifiles/test/atlas.tga"}},animations={A={frames={{image="atlas",rect={x=0,y=0,w=8,h=8}}}}},templates={F={fields={TopLeft="A",Top="A",TopRight="A",Left="A",Middle="A",Right="A",BottomLeft="A",Bottom="A",BottomRight="A"}}}})
@@ -778,6 +816,189 @@ local function artFixture()
   for n,name in ipairs({"A","B","C","D","E","F","G"}) do index.animations[name]={frames={{image="atlas",rect={x=(n-1)*8,y=0,w=8,h=8}}}} end
   local I=fixture(index);return I,index
 end
+run("tab frames, labels and icons track a click without hiding a later page",function()
+  local I,index=artFixture()
+  index.templates.Tabs={fields={Middle="A"}}
+  index.templates.Body={fields={Middle="B"}}
+  local tabs=node("TabBox","Tabs",0,0,54,65,{TabBorderTemplate="Tabs",PageBorderTemplate="Body",TabWidth=32})
+  local a=node("Page","One",0,0,0,0,{TabText="Primary"})
+  local b=node("Page","Two",0,0,0,0,{TabText="Secondary"})
+  local c=node("Page","Icon",0,0,0,0,{TabIcon="C",TabIconActive="D"});c.text=""
+  c.children={node("Label","Child")}
+  for _,p in ipairs({a,b})do p.colors={TabTextColor={.2,.3,.4,1},TabTextActiveColor={1,.5,0,1}} end
+  tabs.children={a,b,c}
+  S.io.fontRevision=7
+  S.click["##tab:Tabs:2"]=true
+  local root=plan(tabs)
+  R.Draw("Test",root,I,box)
+  equal(#S.texts,2);equal(S.texts[1][7],"Primary");equal(S.texts[2][7],"Secondary")
+  equal(S.texts[1][3],.2);equal(S.texts[2][3],1,"only new selection has active color")
+  equal(#S.draws,5);equal(S.draws[4][6],16/64,"inactive icon");equal(S.draws[5][6],8/64,"page border")
+  local hits={}
+  for _,event in ipairs(S.events)do if event.kind=="hit"then hits[#hits+1]=event.args end end
+  equal(#hits,3);equal(hits[3][2],46);equal(hits[3][4],18)
+  S.events={};S.draws={};S.texts={};S.click={["##tab:Tabs:3"]=true}
+  R.Draw("Test",root,I,box)
+  equal(actions("windows","SetTabPage")[1][5],2)
+  equal(S.draws[4][6],24/64,"selected icon");equal(S.texts[3][7],"Child");equal(S.texts[3][2],42)
+  S.tab=2;S.events={};S.draws={};S.texts={};tabs.fields.ShowTabs=false
+  R.Draw("Test",root,I,box)
+  equal(#S.texts,1);equal(S.texts[1][2],20);equal(#S.draws,1);equal(#actions("windows","SetTabPage"),0)
+  local y
+  R.VisitChildren("Test",root,I,box,function(n,at)if n.name=="Child"then y=at.y end end)
+  equal(y,20,"coverage and drawing agree on the hidden header")
+end)
+local function withShippedSkin(skin,revision,checkSkin)
+  local previousBase,previousDofile=api.interfaces.LoadBase,dofile
+  api.interfaces.LoadBase=function(path)return realDofile("layouts/default/"..path:sub(13))end
+  dofile=function(path)
+    if path:sub(1,12)=="lib/layouts/"then return realDofile("layouts/"..skin.."/"..path:sub(13))end
+    return previousDofile(path)
+  end
+  local profile=realDofile("ui/"..skin.."/lib/pack_profile.lua");profile.revision=revision
+  checkSkin(R.New(profile))
+  api.interfaces.LoadBase,dofile=previousBase,previousDofile
+end
+run("shipped Vert song controls and Sparxx mana track their authored locations and sizes",function()
+  local function verify(skin,screen,kind,pattern,expected)
+    withShippedSkin(skin,"fixed-axes",function(I)
+      local root=assert(R.Resolve(screen,I),skin)
+      for _,s in ipairs({1,1.25})do
+        local viewport={x=29,y=31,w=500*s,h=600*s,s=s}
+        local seen=0
+        R.VisitChildren(screen,root,I,viewport,function(n,at)
+          if n.type==kind and n.name:match(pattern)then
+            equal(at.x,viewport.x+n.rect.x*s,n.name);equal(at.y,viewport.y+n.rect.y*s,n.name)
+            equal(at.w,n.rect.w*s,n.name);equal(at.h,n.rect.h*s,n.name)
+            seen=seen+1
+          end
+        end)
+        equal(seen,expected,skin)
+      end
+    end)
+  end
+  verify("vert-stock","ShortDurationBuffWindow","Button","^Buff%d+$",20)
+  verify("Sparxx-stock","PlayerWindow","Gauge","^PlayerMana$",1)
+end)
+run("inventory slots align to the strip, raise the selection and ellipsize in the strip font",function()
+  local I,index=artFixture()
+  index.templates.Header={fields={Middle="A"}}
+  index.templates.Frame={fields={TopLeft="B",Top="C",TopRight="D"}}
+  local tabs=node("TabBox","IW_Subwindows",0,0,292,100,{TabBorderTemplate="Header",PageBorderTemplate="Frame"})
+  for i=1,6 do
+    local page=node("Page","Page"..i,0,0,0,0,{TabText=i==1 and "Longer" or "ABC"})
+    page.font=1;tabs.children[i]=page
+  end
+  local root=plan(tabs)
+  local push=ui.PushFont
+  ui.PushFont=function(face)equal(face,3);push(face)end
+  local function draw()
+    S.events={};S.texts={};S.draws={}
+    R.DrawChildren("InventoryWindow",root,I,{x=10,y=20,w=500,h=100,s=1})
+  end
+  S.io.fontRevision=3;S.hover=true;S.tab=0
+  draw()
+  equal(S.texts[1][7],"Lo...");equal(S.texts[2][7],"ABC")
+  equal(S.texts[1][2],24);equal(S.texts[2][2],26)
+  equal(S.draws[1][2],18);equal(S.draws[1][3],20);equal(S.draws[2][3],22)
+  local hits,tipped=0,false
+  for _,event in ipairs(S.events)do
+    if event.kind=="hit"then
+      equal(event.args[2],18+46*hits);equal(event.args[4],46);hits=hits+1
+    elseif event.kind=="tooltip" and event.args[1]=="Longer"then tipped=true end
+  end
+  equal(hits,6);check(tipped)
+  equal(S.draws[#S.draws][2],64,"top edge begins after selected tab")
+  equal(S.draws[#S.draws][3],40,"frame joins raised tab above body")
+  tabs.rect.w=466;S.tab=1
+  draw()
+  equal(S.texts[1][7],"Longer");equal(S.texts[1][2],26);equal(S.texts[2][2],24)
+  equal(S.draws[#S.draws-1][4],93);equal(S.draws[#S.draws][2],168)
+  ui.PushFont=push
+end)
+run("inventory page borders move both the painted hit box and coverage traversal",function()
+  local I,index=artFixture()
+  index.templates.Edges={fields={Left="A",Right="B"}}
+  index.templates.Pane={fields={Border={Left="A",Right="B",Top="C",Bottom="D"}}}
+  local tabs=node("TabBox","IW_Subwindows",0,0,180,120,{PageBorderTemplate="Edges"})
+  local page=node("Page","Inventory",0,0,0,0,{TabText="Inventory"})
+  local button=node("Button","Action",0,0,20,16)
+  tabs.children={page};page.children={button}
+  local root=plan(tabs)
+  local function verify(x,y,scale)
+    S.events={};S.tab=0
+    local at={x=10,y=20,w=180*scale,h=120*scale,s=scale}
+    local painted,visited=false,false
+    R.DrawChildren("InventoryWindow",root,I,at)
+    for _,event in ipairs(S.events)do
+      if event.kind=="hit" and event.args[4]==20*scale then
+        equal(event.args[2],x);equal(event.args[3],y);painted=true
+      end
+    end
+    R.VisitChildren("InventoryWindow",root,I,at,function(child,r)
+      if child==button then equal(r.x,x);equal(r.y,y);visited=true end
+    end)
+    check(painted and visited)
+  end
+  verify(18,44,1);verify(26,68,2)
+  index.templates.Edges.fields.Right=nil
+  verify(10,44,1)
+  tabs.fields.PageBorderTemplate="Page_Border_Null"
+  local pane=node("Screen","Framed",0,0,160,80,{DrawTemplate="Pane",Style_Border=true})
+  pane.children={button};page.children={pane}
+  verify(18,48,1)
+end)
+run("every installed inventory tab strip retains the selected skin's text and hit targets",function()
+  local catalog=assert(io.open("skins.json","r"))
+  local data=catalog:read("a");catalog:close()
+  local checked=0
+  local function verify(skin,I)
+    local function findTabs(n)
+      if n.type=="TabBox" and n.name=="IW_Subwindows" then return n end
+      for _,child in ipairs(n.children)do
+        local found=findTabs(child);if found then return found end
+      end
+    end
+    local source=assert(findTabs(R.Resolve("InventoryWindow",I)),skin)
+    -- Isolate the shipped strip from the page bodies and their item models.
+    local tabs=node("TabBox",source.name,0,0,1024,100,source.fields)
+    tabs.anchors={explicit={left=false,right=false,top=false,bottom=false}}
+    for i,p in ipairs(source.children)do
+      local page=node("Page",p.name,0,0,0,0,p.fields)
+      page.colors,page.font,page.text=p.colors,p.font,p.text
+      tabs.children[i]=page
+    end
+    S.interfaceImages={}
+    for _,entry in pairs(I.index.images)do
+      if entry.interface_path then
+        S.interfaceImages[entry.interface_path]={entry.interface_path,entry.width,entry.height}
+      end
+    end
+    S.hover=false;S.io.fontRevision=4
+    for _,selected in ipairs({1,#tabs.children})do
+      S.draws={};S.events={};S.texts={};S.tab=selected-1
+      R.DrawChildren("InventoryWindow",plan(tabs),I,{x=box.x,y=box.y,w=1024,h=100,s=1})
+      local count=0
+      for _,event in ipairs(S.events)do
+        if event.kind=="hit"then
+          count=count+1;check(event.args[4]>0 and event.args[2]+event.args[4]<=box.x+1024,skin)
+        end
+      end
+      equal(count,#tabs.children,skin)
+      equal(#S.texts,#tabs.children,skin)
+      for i,page in ipairs(tabs.children)do
+        equal(S.texts[i][7],page.fields.TabText,skin)
+        local expected=selected==i and page.colors.TabTextActiveColor or page.colors.TabTextColor
+        for c=1,4 do equal(S.texts[i][2+c],expected[c],skin) end
+      end
+    end
+    checked=checked+1
+  end
+  for skin in data:gmatch('"source"%s*:%s*"([^"]+)"')do
+    withShippedSkin(skin,"inventory-tabs",function(I)verify(skin,I)end)
+  end
+  equal(checked,20)
+end)
 run("dynamic static artwork hides replaces and draws live atlas cells",function()
   local I=artFixture();local n=node("StaticAnimation","Indicator");n.art.animation="A";local p=plan(n)
   S.art["Indicator:decal"]=table.pack(false);R.Draw("Test",p,I,box);equal(#S.draws,0,"explicitly hidden")
@@ -914,6 +1135,23 @@ run("hotbuttons keep icon tint cooldown direction and mapped key text",function(
   check(cooldown,"cooldown covers the bottom 75 percent")
   local key=false;for _,v in ipairs(S.texts) do if v[7]=="Ctrl+1" then key=true end end
   check(key,"configured hotkey caption survives source presentation")
+end)
+run("hotbutton faces centre wrapped captions and keep keys above live item counts",function()
+  local I=fixture();local p=plan(node("HotButton","HB_Button1",0,0,40,40))
+  S.hotInfo={label="Melee Attack",social=true,color={.2,.7,.9}}
+  S.text.HB_Button1={"1",true}
+  R.Draw("HotButtonWnd2",p,I,box)
+  equal(#S.texts,3)
+  local first,second,key=table.unpack(S.texts)
+  equal(first[7],"Melee");equal(first[1],12.5);equal(first[2],26);equal(first[3],.2)
+  equal(second[7],"Attack");equal(second[2],40)
+  equal(key[7],"1");equal(key[1],39);equal(key[2],21);equal(key[3],1)
+  S.texts={};S.hotInfo={label="Find"};S.text.HB_Button1={"",true}
+  R.Draw("HotButtonWnd2",p,I,box)
+  equal(#S.texts,1);equal(S.texts[1][1],16);equal(S.texts[1][2],33)
+  S.texts={};S.hotInfo={tex={},stackCount=21}
+  R.Draw("HotButtonWnd2",p,I,box)
+  equal(#S.texts,1);equal(S.texts[1][7],"21");equal(S.texts[1][2],46)
 end)
 run("per-instance authored hotbar layouts resolve before the shared family",function()
   local generic,specific=plan(node("Button","Wide")),plan(node("Button","Tall"))
@@ -1288,6 +1526,82 @@ run("source checkbox decals retain checked hover and disabled states",function()
   index.templates.Check.fields.PressedFlybyDecal="";S.draws={}
   R.DecorateWidget(I,"Checkbox",box,{checked=true,hovered=true});equal(S.draws[1][6],8/64,"empty schema hover default retains checked artwork")
 end)
+run("button state art and window frame are independent scaled layers",function()
+  local I,index=artFixture()
+  index.templates.Frame={type="WindowDrawTemplate",fields={Background="A",
+    Border={Left="B",Right="B",Top="B",Bottom="B"}}}
+  index.templates.Face={type="ButtonDrawTemplate",fields={Normal="C",Pressed="D",NormalDecal="E"}}
+  local n=node("Button","Layered",2,3,62,24,{Style_Border=true,DecalOffset={X=4,Y=5},DecalSize={CX=7,CY=8}})
+  n.art.drawTemplate="Frame";n.art.template="Face"
+  S.states.Layered={checked=true};S.hover=false;S.click["##pack:Layered"]=true
+  R.Draw("Test",plan(n),I,{x=10,y=20,w=400,h=200,s=2})
+  equal(#S.draws,7);equal(S.draws[1][6],0,"backdrop")
+  local face=S.draws[2];equal(face[6],24/64,"checked button face")
+  equal(face[2],30);equal(face[3],42);equal(face[4],122);equal(face[5],58)
+  for i=3,6 do equal(S.draws[i][6],8/64,"window edge")end
+  local decal=S.draws[7];equal(decal[6],32/64)
+  equal(decal[2],22);equal(decal[3],36);equal(decal[4],36);equal(decal[5],52)
+  local hit
+  for _,e in ipairs(S.events)do if e.kind=="hit"then hit=e.args end end
+  equal(hit[4],124);equal(hit[5],48);equal(#actions("windows","ClickChild"),1)
+  n.art.template=nil;n.fields.ButtonDrawTemplate={Normal="F",Flyby="G"}
+  n.fields.Style_Transparent=true;n.fields.Style_Border=false
+  S.draws={};S.states.Layered=nil;S.click={};S.hover=true
+  R.Draw("Test",plan(n),I,box)
+  equal(#S.draws,1);equal(S.draws[1][6],48/64,"inline hover without window layers")
+  equal(S.draws[1][2],12);equal(S.draws[1][4],74)
+end)
+run("decal-only buttons and live role cells leave empty pixels clear",function()
+  local I,index=artFixture()
+  index.templates.Generic={fields={Normal="A"}};index.style.button={template="Generic"}
+  local n=node("Button","Role",0,0,28,30,{DecalSize={CX=8,CY=9},DecalOffset={X=2,Y=3}})
+  local texture={}
+  S.art["Role:decal"]=table.pack(texture,0.3,0.4,0.5,0.6)
+  R.PaintControl("ExtendedTargetWnd",n,box,I)
+  equal(#S.draws,1);local cell=S.draws[1]
+  equal(cell[1],texture);equal(cell[2],12);equal(cell[3],23);equal(cell[4],20);equal(cell[5],32)
+  equal(cell[6],0.3);equal(cell[9],0.6)
+  S.draws={};n.fields.ButtonDrawTemplate={NormalDecal="B",PressedDecal="C"}
+  S.art["Role:decal"]=table.pack(false)
+  R.PaintControl("ExtendedTargetWnd",n,box,I);equal(#S.draws,0)
+  S.art={};R.PaintControl("ExtendedTargetWnd",n,box,I,{checked=true})
+  equal(#S.draws,1);equal(S.draws[1][6],16/64)
+  S.art["Role:decal"]=table.pack("D");R.PaintControl("ExtendedTargetWnd",n,box,I)
+  equal(#S.draws,2);equal(S.draws[2][6],24/64)
+  R.PaintControl("ExtendedTargetWnd",n,box,I,{skipDecal=true});equal(#S.draws,2)
+  for _,e in ipairs(S.events)do check(e.kind~="hit" and e.kind~="action","row owns input")end
+  S.draws={};S.click["##pack:Role"]=true
+  R.Draw("Test",plan(n),I,box);equal(#S.draws,1);equal(S.draws[1][6],24/64)
+  equal(#actions("windows","ClickChild"),1)
+  for _,e in ipairs(S.events)do check(e.kind~="fill" and e.kind~="border","no invented frame under decals")end
+  n.fields.ButtonDrawTemplate={Normal="MissingBase"};S.art={};S.draws={};S.events={}
+  R.Draw("Test",plan(n),I,box)
+  local fill,border
+  for _,e in ipairs(S.events)do fill=fill or e.kind=="fill";border=border or e.kind=="border" end
+  check(fill and border,"a broken base reference still needs fallback artwork")
+end)
+run("extended target role cells use checked vertical grid coordinates and renew the texture",function()
+  local I=artFixture()
+  local n=node("Button","Role",0,0,32,32,{ButtonDrawTemplate={},DecalSize={CX=12,CY=12}})
+  local path="uifiles/default/TargetRole.tga"
+  S.assetInfo={[path]={"roles",64,128}}
+  local function paint(index)
+    S.art["Role:decal"]=table.pack("A_TargetRoleIcon#"..index)
+    R.PaintControl("ExtendedTargetWnd",n,box,I)
+  end
+  paint(0);paint(9);paint(31)
+  equal(#S.draws,3)
+  equal(S.draws[1][6],0);equal(S.draws[1][7],0)
+  equal(S.draws[2][6],1/4);equal(S.draws[2][7],1/8)
+  equal(S.draws[3][6],3/4);equal(S.draws[3][7],7/8)
+  equal(S.draws[3][8],1);equal(S.draws[3][9],1)
+  paint(32);paint("-2");paint("0.5");paint("1x")
+  S.frame=S.frame+1;S.assetInfo[path]={"wrong",128,128};paint(1)
+  S.frame=S.frame+1;S.assetInfo[path]=false;paint(1)
+  equal(#S.draws,3);check(I.messages["role-index"]);check(I.messages["role-grid"])
+  S.frame=S.frame+1;S.assetInfo[path]={"new",64,128};paint(1)
+  equal(#S.draws,4);equal(S.draws[4][1],"new")
+end)
 run("button base and decal layers remain independent with model overrides",function()
   local I,index=artFixture();index.templates.Button={fields={Normal="A",Pressed="B",Disabled="C",PressedDisabled="D",NormalDecal="E",PressedDecal="F"}}
   local n=node("Button","Setting");n.art.drawTemplate="Button";S.hover=false;S.states.Setting={checked=true}
@@ -1550,6 +1864,22 @@ run("text entry obeys disabled OK and never dispatches Enter from another model"
   check(R.Draw("TextEntryWnd",p,I,box));equal(#actions("windows","ClickChild"),0);equal(S.accepted,nil)
   p.children[2].fields.Style_Multiline=true;equal(R.testProductionCompatible("TextEntryWnd",p,I),false)
   p.children[2].fields.Style_Multiline=false;S.text.Entry={"",false};equal(R.CanDraw(p,I,"TextEntryWnd"),false,"a familiar ID without supplied model text is unavailable")
+end)
+run("a kept entry does not steal focus and a reopened entry gets it",function()
+  local I=fixture();local p=textPrompt()
+  local previous=ui.GetFrameCount
+  ui.GetFrameCount=function()error("visibility stamped a frame")end
+  ui.MemoFrame=function()return S.frame end
+  ui.IsWindowAppearing=function()return S.appearing end
+  local function draw(appearing)
+    S.events={};S.appearing=appearing
+    R.TrackWindow("TextEntryWnd",true,I);check(R.Draw("TextEntryWnd",p,I,box))
+    for _,event in ipairs(S.events)do if event.kind=="focus"then return true end end
+    return false
+  end
+  check(draw(true));S.frame=50;check(not draw(false));S.frame=80;check(draw(true))
+  R.TrackWindow("TextEntryWnd",false,I);check(draw(false))
+  ui.GetFrameCount,ui.IsWindowAppearing,ui.MemoFrame=previous,nil,nil
 end)
 run("text entry refocuses after a hidden presenter skips HUD entirely",function()
   local I=fixture();local p=textPrompt()

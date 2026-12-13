@@ -10,7 +10,7 @@ from PIL import Image
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 from portable_layouts import ROOT, literal, read_lua
-from verify_render_matrix import compare_captures, installed_page
+from verify_render_matrix import check_replay, compare_captures, installed_page
 
 
 class HudPageArtworkTest(unittest.TestCase):
@@ -121,6 +121,23 @@ class AtlasCaptureTest(unittest.TestCase):
         self.page["cells"][next(iter(self.page["cells"]))][0] = 3
         self.write_page()
         self.assertFalse(self.compare()["geometry"])
+
+    def test_empty_recordings_cannot_establish_parity(self):
+        for folder in (self.old, self.new):
+            (folder/"icons.csv").write_text("window,sheet,x,y,w,h,u0,v0,u1,v1\n")
+            (folder/"visible-stream.txt").write_text("LIST Buffs\n")
+        result = self.compare()
+        self.assertFalse(result["icons"])
+        self.assertFalse(result["geometry"])
+
+    def test_replay_requires_a_hud_draw_and_a_separate_forced_control(self):
+        for log in ("", "KEPT Login 12", "KEPT Buffs 0", "KEPT Hotbuttons 2 12"):
+            with self.assertRaises(RuntimeError):
+                check_replay(log, True, self.new)
+        check_replay("KEPT Chat 1 8\n", True, self.new)
+        check_replay("", False, self.old)
+        with self.assertRaises(RuntimeError):
+            check_replay("KEPT Chat 1 8\n", False, self.old)
 
     def test_icons_require_exact_uvs_and_square_bounds(self):
         original = (self.old/"icons.csv").read_text()

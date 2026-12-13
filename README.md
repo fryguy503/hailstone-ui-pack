@@ -22,7 +22,8 @@ Existing accounts, other addons, saved window positions and sizes remain intact.
 Use the frame menu's **Reset size** or **Reset position** to restore authored defaults.
 
 Use the modular Lua UI client described in [client requirements](client/README.md).
-UI addons have full client interface access; install only code you trust.
+UI addons can operate client controls through the public API. Hailstone reserves
+some actions for its built-in UI. Install only code you trust.
 
 ### Rendering support
 
@@ -32,7 +33,15 @@ The standard Add-ons update supplies the renderer to existing installs and uses
 the same interface IDs. On servers that enforce an add-on allowlist, the pack
 uses the existing `fryguy503/hailstone-ui-pack` entry.
 
-See [client requirements](client/README.md) for compatibility details.
+**Alt+right-click** a supported window and choose **Use Modern layout** to
+use Modern's controls for that window. Clear it to restore the skin's layout.
+The choice is remembered for each character, skin and window. See
+[choosing Modern controls](docs/interfaces.md#choosing-modern-controls) for
+tray presets, hotbar paging and click-through windows.
+
+The pack uses Hailstone's HUD cache where available. Client builds differ
+in which controls can reuse a draw. See [client requirements](client/README.md)
+and [validation](docs/validation.md) for the test configurations and limits.
 
 ## How the interfaces work
 
@@ -66,12 +75,11 @@ window moves take precedence. Small viewports may still require manual adjustmen
 Existing saved sizes also take precedence. Use the frame menu's **Reset size**
 to restore a skin's source dimensions, or **Reset position** for its initial placement.
 
-This remains a preview. Revised gameplay layouts need fresh visual and interaction
-acceptance; earlier login captures do not establish source-body fidelity. Full
-original pixel parity is not claimed. The host does not expose an inventory
-character-render texture, so the source character-preview area has no fabricated
-portrait. Missing original artwork uses diagnosed, coordinated fallbacks where
-available; compatible shared resources are identified separately from originals.
+Version 0.2.0 is the first stable release of the twenty-skin pack. The
+inventory grids were checked against 18 classic captures. Text rendering,
+fade and some artwork still differ. The host does not expose an inventory
+character-render texture, so the character-preview area remains empty.
+Missing artwork uses compatible shared resources where available.
 See [validation](docs/validation.md) and
 [acceptance](docs/acceptance.md).
 

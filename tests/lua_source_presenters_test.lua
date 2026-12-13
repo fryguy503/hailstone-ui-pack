@@ -71,6 +71,108 @@ dofile=function(path)if modules[path]then return modules[path]end;return origina
 rawset(_G,"hailstone_skin_presenters",nil)
 local P=originalDofile(root.."/shared/source_presenters.lua")
 local B=modules["lib/pack_bindings.lua"]
+for _,screen in ipairs({"Chat1","Chat32","BreathWindow","CastingWindow","AggroMeterWnd"})do
+  eq(B.UnderlayPrefix(screen),false)
+end
+eq(B.UnderlayPrefix("Chat33"),nil)
+eq(B.UnderlayPrefix("PlayerWindow"),"A_AttackIndicatorAnim")
+do
+  local original=hs.UI.character
+  local calls=0
+  hs.UI.Supports=function(module,member)
+    calls=calls+1
+    return hs.UI[module][member]~=nil
+  end
+  for _=1,3 do eq(B.Function("character","Gauge"),original.Gauge) end
+  eq(calls,1)
+  hs.UI.character={Gauge=original.Gauge}
+  eq(B.Function("character","Gauge"),original.Gauge);eq(calls,2)
+  hs.UI.character.Gauge=function()return .75 end
+  eq(B.Function("character","Gauge")(),.75);eq(calls,3)
+  hs.UI.character.Gauge=nil
+  eq(B.Function("character","Gauge"),nil)
+  hs.UI.character=original
+  hs.UI.Supports=function()return false end
+  eq(B.Function("character","Gauge"),nil)
+  hs.UI.Supports=nil
+  eq(B.Function("character","Gauge"),original.Gauge)
+end
+do
+  -- On a replay-capable host the maintenance callback can be kept while
+  -- one chat redraws. Every chat must read the shared dependencies itself.
+  local oldFrame,oldWindows,oldState=ui.GetFrameCount,hs.UI.chat.Windows,hs.UI.session.GameState
+  local keys,shares,sessionReads,chatReads,memos={},0,0,0,0
+  local revision=0
+  ui.StateRevision=function()return revision end
+  ui.GetFrameCount=function()error("replay disabled by frame read")end
+  ui.MemoFrame=function()memos=memos+1;return frame end
+  ui.FrameShared=function(key,build)
+    shares=shares+1
+    if not keys[key]or keys[key].frame~=frame then keys[key]={frame=frame,value=build()} end
+    return keys[key].value
+  end
+  local current=windows
+  hs.UI.chat.Windows=function()chatReads=chatReads+1;return current end
+  hs.UI.session.GameState=function()sessionReads=sessionReads+1;return state end
+  rawset(_G,"hailstone_skin_presenters",nil)
+  local replay=originalDofile(root.."/shared/source_presenters.lua")
+  local rootPlan={type="Screen",rect={w=100,h=100},children={}}
+  local blank={Draw=function()return true end,DrawChildren=function()end}
+  local box,layout={x=0,y=0,w=100,h=100,s=1},{}
+  replay.Size("HotButtonWnd",rootPlan,context.instance,blank,layout)
+  replay.Draw("HotButtonWnd",rootPlan,context.instance,box,blank,layout)
+  replay.Size("PlayerWindow",rootPlan)
+  replay.Draw("PlayerWindow",rootPlan,context.instance,box,blank)
+  eq(memos,2);eq(shares,0);eq(chatReads,0);eq(sessionReads,0)
+  replay.Size("ItemDisplayWindow",rootPlan)
+  eq(sessionReads,1);eq(chatReads,0)
+  replay.Frame()
+  local before=shares
+  local _,h=replay.Size("Chat1",rootPlan)
+  eq(h,124)
+  replay.Size("Chat2",rootPlan)
+  eq(shares,before+4);eq(sessionReads,1);eq(chatReads,1)
+  frame=frame+1;current={}
+  _,h=replay.Size("Chat1",rootPlan)
+  eq(h,100);eq(sessionReads,2);eq(chatReads,2)
+  local probes,visible,released=0,true,false
+  local oldShown=hs.UI.windows.ChildShown
+  ui.IsMouseReleased=function()return released end
+  hs.UI.windows.ChildShown=function()probes=probes+1;return visible end
+  local bar={type="Screen",rect={w=300,h=60},children={},_packColorsNormalized=true}
+  for n=1,12 do bar.children[n]={type="HotButton",name="HB_Button"..n,rect={w=20,h=20}} end
+  blank.Draw=function(screen,plan)
+    local node=plan.children[1]
+    eq(B.Shown(screen,node),visible)
+    replay.Click(screen,node)
+    visible=not visible
+    eq(B.Shown(screen,node),visible)
+    return true
+  end
+  local function checkSlotReads(expected,afterSize)
+    frame=frame+1;visible=true;probes=0
+    replay.Size("HotButtonWnd",bar,context.instance,blank,layout)
+    eq(probes,12)
+    if afterSize then afterSize() end
+    replay.Draw("HotButtonWnd",bar,context.instance,box,blank,layout)
+    eq(probes,expected)
+  end
+  checkSlotReads(14) -- cold placement
+  checkSlotReads(13) -- stable placement shares the twelve checks, then a click invalidates
+  checkSlotReads(14,function()revision=revision+1;visible=false end)
+  checkSlotReads(14,function()released=true;visible=false end)
+  released=false
+  checkSlotReads(14,function()
+    visible=false
+    local original=hs.UI.windows.ChildShown
+    hs.UI.windows.ChildShown=function(...)return original(...) end
+  end)
+  hs.UI.windows.ChildShown=oldShown
+  ui.StateRevision,ui.IsMouseReleased=nil,nil
+  rawset(_G,"hailstone_skin_presenters",P)
+  ui.GetFrameCount,ui.MemoFrame,ui.FrameShared=oldFrame,nil,nil
+  hs.UI.chat.Windows,hs.UI.session.GameState=oldWindows,oldState
+end
 do
   local old=rawget(_G,"hailstone_skin_status_presenters")
   local lookups,visible=0,true
@@ -233,6 +335,49 @@ eq(B.UseHostRect("ItemDisplayWindow",{name="IDW_ModButton"}),false)
 local enabled,checked,value,maximum=B.State("InventoryWindow",{name="IW_Destroy",fields={}})
 eq(enabled,true);eq(checked,false);eq(value,17);eq(maximum,99)
 eq(B.State("InventoryWindow",{name="UnknownAction",type="Button"}),false)
+do
+  local api=hs.UI.windows
+  local state,show=api.ChildState,api.Show
+  local available,enabled,missing=true,true,false
+  api.ChildState=function(screen,name)
+    if screen~="InventoryWindow" then if not missing then return true end;return end
+    if name=="IW_CrystalBalances" then return true,available end
+    if name=="IW_CreateRadiant" or name=="IW_CreateEbon" or name=="IW_ReclaimCrystals" then return enabled end
+    return true
+  end
+  api.Show=function(window,value)record("openInventoryTool",window,value)end
+  for name,action in pairs({IW_GoodPoints="IW_CreateRadiant",IW_EvilPoints="IW_CreateEbon",
+      IW_ReclaimButton="IW_ReclaimCrystals"}) do
+    local button={name=name,type="Button"}
+    local clicks=count("click")
+    available=false
+    eq(B.State("InventoryWindow",button),false)
+    eq(B.Click("InventoryWindow",button,"left"),false)
+    available,enabled=true,false
+    eq(B.State("InventoryWindow",button),false)
+    eq(B.Click("InventoryWindow",button,"left"),false)
+    enabled=true
+    eq(B.State("InventoryWindow",button),true)
+    eq(B.Click("InventoryWindow",button,"right"),false)
+    eq(B.Click("InventoryWindow",button,"left",true),false)
+    eq(count("click"),clicks)
+    eq(B.Click("InventoryWindow",button,"left"),true)
+    eq(count("click"),clicks+1);eq(calls[#calls][3],action);eq(calls[#calls][4],"left")
+  end
+  for name,window in pairs({IW_Achievements="AchievementsWnd",IW_PlotItems="RealEstateItemsWnd",
+      Hailstone_AdvancedInventory="InventoryManagerWnd"}) do
+    local button={name=name,type="Button"}
+    missing=true
+    eq(B.State("InventoryWindow",button),false);eq(B.Click("InventoryWindow",button,"left"),false)
+    missing=false
+    eq(B.State("InventoryWindow",button),true)
+    eq(B.Click("InventoryWindow",button,"right"),false)
+    eq(B.Click("InventoryWindow",button,"left"),true)
+    eq(calls[#calls][2],window);eq(calls[#calls][3],true)
+  end
+  eq(count("openInventoryTool"),3)
+  api.ChildState,api.Show=state,show
+end
 eq(B.Events("PlayerWindow",{name="PlayerHP"}).right,true)
 eq(B.Events("PlayerWindow",{name="PlayerMana"}).left,true)
 eq(B.DrawControl("InventoryWindow",{type="InvSlot",slot="inventory/Equip 13"},{x=9,y=11,w=40,h=40,s=1},context.instance,{}),true)
@@ -244,6 +389,40 @@ modules["lib/items.lua"].InvSlot=function()error("slot helper failure")end
 eq(pcall(P.DrawControl,"InventoryWindow",{type="InvSlot",slot=13},{x=0,y=0,w=40,h=40,s=1},context.instance,{}),false)
 eq(context.instance.sourceSlotNode,"outer-slot")
 context.instance.sourceSlotNode=nil;modules["lib/items.lua"].InvSlot=invSlot
+do
+  local items=modules["lib/items.lua"]
+  local oldHas=hs.UI.inventory.HasSlot
+  local owner=context.instance
+  local box={x=9,y=11,w=40,h=38,s=1}
+  local cell={type="InvSlot",slot="inventory/Equip 23/0",art={background="Well"}}
+  local available,draws,wells=true,0,0
+  local probe={Animation=function(instance,art,at)
+    eq(art,"Well");eq(at,box);wells=wells+1;return true
+  end}
+  hs.UI.inventory.HasSlot=function(parent,index)
+    eq(parent,23);eq(index,0);return available
+  end
+  items.DrawInvSlot=function(parent,index,x,y,size)
+    eq(parent,23);eq(index,0);eq(x,9);eq(y,11);eq(size,38)
+    eq(owner.sourceSlotNode,cell);draws=draws+1
+  end
+  eq(P.InventorySlot(cell),nil)
+  eq(P.DrawControl("InventoryWindow",cell,box,owner,probe),true)
+  eq(draws,1);eq(wells,0);eq(owner.sourceSlotNode,nil)
+  available=false
+  eq(P.DrawControl("InventoryWindow",cell,box,owner,probe),true)
+  hs.UI.inventory.HasSlot=nil
+  eq(P.DrawControl("InventoryWindow",cell,box,owner,probe),true)
+  eq(draws,1);eq(wells,2)
+  for _,invalid in ipairs({"inventory/Equip 22/0","inventory/Equip 33/0","inventory/Equip 23/-1",
+      "inventory/Equip 23/255","inventory/Equip 23/2/1","inventory/Equip 23/0garbage"})do
+    cell.slot=invalid
+    eq(P.DrawControl("InventoryWindow",cell,box,owner,probe),false)
+  end
+  eq(draws,1);eq(wells,2)
+  hs.UI.inventory.HasSlot=oldHas
+  items.DrawInvSlot=nil
+end
 local doll={type="Screen",name="IW_CharacterView",fields={Style_Border=true}}
 local dollPaints=0
 eq(P.DrawControl("InventoryWindow",doll,{x=9,y=11,w=40,h=60,s=1},context.instance,
@@ -507,6 +686,35 @@ local oldHot={type="Screen",rect={w=300,h=100},children={{type="Button",name="HB
 eq(P.CanDraw("HotButtonWnd3",oldHot,context.instance),true)
 P.Size("HotButtonWnd3",oldHot,context.instance,hr)
 eq(B.Shown("HotButtonWnd3",oldHot.children[2]),false)
+do
+  -- A wide authored tile can leave only a sliver of the final row showing.
+  -- Both the artwork and the input rectangle must fit, at either scale.
+  local orig=hs.UI.hotbars.Setting
+  local percent,spinner=100,true
+  hs.UI.hotbars.Setting=function(_,key)if key=="PercentSize"then return percent end;return spinner end
+  local tile={type="TileLayoutBox",name="HB_HotButtonLayout",rect={w=316,h=45},
+    fields={Spacing=4,SecondarySpacing=2,SnapToChildren=true},anchors={bottomToTop=false},children={}}
+  for n=1,12 do tile.children[n]={type="HotButton",name="HB_Button"..n,rect={w=36,h=30}} end
+  local page={type="Label",name="HB_CurrentPageLabel",rect={w=20,h=12}}
+  local arrow={type="Button",name="HB_PageLeftButton",rect={w=12,h=12}}
+  local template={rightToLeft=false,bottomToTop=false,left=4,right=16,top=0,bottom=0}
+  local bar={type="Screen",rect={w=350,h=49},children={tile,page,arrow,
+    {name="HB_HorizontalBarTemplate",anchors=template},{name="HB_NoSpinnerBarTemplate",anchors=template}}}
+  local render=setmetatable({Draw=function(screen,prepared)
+    eq(prepared.children[2].name,"HB_HorizontalCurrentPageLabel")
+    eq(P.Shown(screen,prepared.children[2])~=false,spinner)
+    eq(P.Shown(screen,prepared.children[3])~=false,spinner)
+    return true
+  end},{__index=hr})
+  for _,scale in ipairs({1,1.5})do
+    percent,spinner=100*scale,scale==1
+    local w,h=P.Size("HotButtonWnd5",bar,context.instance,render)
+    eq(w,4+336*scale);eq(h,4+62*scale)
+    eq(P.Draw("HotButtonWnd5",bar,context.instance,{x=0,y=0,w=w-4,h=h-4,s=1},render),true)
+  end
+  eq(page.name,"HB_CurrentPageLabel");eq(bar.rect.h,49)
+  hs.UI.hotbars.Setting=orig
+end
 eq(oldHot.children[1].type,"Button")
 local target,control=B.HotTarget("BandolierWnd",{type="HotButton",eqType="hotbutton/Bar 8/0"})
 eq(target,"HotButtonWnd9");eq(control,"HB_Button1")
@@ -651,6 +859,45 @@ P.Draw("HotButtonWnd",incomplete,context.instance,{x=0,y=0,w=40,h=564,s=1},reach
 eq(#extraNames,3);eq(extraNames[3],"HB_Button12")
 local nativeBar,nativeButton=B.HotTarget("HotButtonWnd",extraNodes[3])
 eq(nativeBar,"HotButtonWnd");eq(nativeButton,"HB_Button12")
+do
+  -- Extra decorations and embedded inventory slots still paint, but only
+  -- a slot, its ancestors or its flow siblings can change bar coverage.
+  local oldShown,oldSetting,oldRevision=hs.UI.windows.ChildShown,hs.UI.hotbars.Setting,hs.UI.hotbars.SettingsRevision
+  local revision,percent,reads,probes,audits,padding=0,100,0,{},0,true
+  hs.UI.hotbars.SettingsRevision=function()return revision end
+  hs.UI.hotbars.Setting=function(_,k)reads=reads+1;if k=="PercentSize"then return percent end;return true end
+  hs.UI.windows.ChildShown=function(_,name)
+    probes[name]=(probes[name] or 0)+1
+    if name=="Pad"then return padding end
+  end
+  local bar={type="Screen",rect={w=240,h=80},_packColorsNormalized=true,children={
+    {type="InvSlot",name="Pri",slot="inventory/Equip 13"},{type="Label",name="Decoration"},
+    {type="TileLayoutBox",name="Tile",children={{type="Label",name="Pad"}}}}}
+  for i=1,12 do
+    bar.children[3].children[i+1]={type="HotButton",name="HB_Button"..i,rect={w=20,h=20}}
+  end
+  local probe={VisitChildren=function(screen,plan,_,_,visit,opts)
+    audits=audits+1
+    eq(opts.nodes[plan.children[1]],nil);eq(opts.nodes[plan.children[2]],nil)
+    local tile=plan.children[3];eq(opts.nodes[tile],true)
+    for i=2,padding and 12 or 13 do visit(tile.children[i]) end
+  end}
+  local w,h=P.Size("HotButtonWnd8",bar,context.instance,probe)
+  eq(w,240);eq(h,112);eq(audits,1);eq(reads,2)
+  for i=1,3 do frame=frame+1;P.Size("HotButtonWnd8",bar,context.instance,probe) end
+  eq(probes.Pri,nil);eq(probes.Decoration,nil);eq(probes.Pad,4);eq(probes.Tile,4);eq(probes.HB_Button12,4)
+  eq(audits,1);eq(reads,2)
+  padding=false
+  w,h=P.Size("HotButtonWnd8",bar,context.instance,probe)
+  eq(h,80);eq(audits,2);eq(reads,2)
+  percent,revision=150,1
+  w,h=P.Size("HotButtonWnd8",bar,context.instance,probe)
+  eq(w,360);eq(h,120);eq(audits,3);eq(reads,4)
+  hs.UI.hotbars.Setting=oldSetting
+  w,h=P.Size("HotButtonWnd8",bar,context.instance,probe)
+  eq(w,240);eq(audits,4) -- a replaced settings reader cannot reuse the old result
+  hs.UI.windows.ChildShown,hs.UI.hotbars.SettingsRevision=oldShown,oldRevision
+end
 local socketPlan={type="Screen",rect={w=100,h=100},children={{type="Button",name="IDW_Socket_Slot_1_Item",rect={w=40,h=40},unreachable=true}}}
 hs.UI.windows.ChildShown=function(_,name)return name=="IDW_Socket_Slot_1_Item"or name=="IDW_Appearance_Socket_Item"end
 extraNames={}
@@ -868,6 +1115,111 @@ local function inspectItem(plan,instance,width,height,s)
   if inherited then eq(getmetatable(seen.IDW_ItemInfo1.fields),inherited)end
   return prepared,extent,seen
 end
+-- Walk the real clipped geometry of every authored bar. Count the native
+-- destinations at the point of paint, including any added slots. A hidden,
+-- duplicated or cross-bar action is a failure even if the grid looks full.
+local embedded,intersecting,bagCells=0,0,0
+local function inspectHotbars(instance)
+  local shown,columns,release=hs.UI.windows.ChildShown,settings["hud.perRow.HotButtonWnd2"],ui.IsMouseReleased
+  local items=modules["lib/items.lua"]
+  local drawItem=items.DrawInvSlot
+  hs.UI.windows.ChildShown=function()return nil end
+  settings["hud.perRow.HotButtonWnd2"]=nil
+  ui.IsMouseReleased=function()return false end
+  local probe=setmetatable({},{__index=realR})
+  for bar=1,10 do
+    local name=bar==1 and "HotButtonWnd" or "HotButtonWnd"..bar
+    local plan=assert(realR.Resolve(name,instance))
+    local layout,seen={},{}
+    local inset=realR.ChromeInsets(plan,instance,1)
+    local checkColumns=bar==1 and currentSkin=="default" and 12 or nil
+    local function checkEmbedded(node,at)
+      if node.type=="InvSlot" and P.InventorySlot(node) then
+        local draws=0
+        items.DrawInvSlot=function(n,bag,x,y,size)
+          eq(n,P.InventorySlot(node));eq(bag,nil);eq(x,at.x);eq(y,at.y);eq(size,math.min(at.w,at.h))
+          eq(instance.sourceSlotNode,node);draws=draws+1
+        end
+        eq(P.DrawControl(name,node,at,instance,probe),true)
+        eq(draws,1);eq(instance.sourceSlotNode,nil)
+        embedded=embedded+1
+      end
+    end
+    local function countSlot(node,at,visible)
+      if node.type=="InvSlot" and P.InventorySlot(node) then intersecting=intersecting+1 end
+      if node.type~="HotButton" then return end
+      local screen,slot=B.HotTarget(name,node)
+      eq(screen,name);eq(seen[slot],nil);seen[slot]=true
+      if checkColumns then
+        -- The outer LayoutVertical must not move the snapped tile back to
+        -- the client origin. Match the rendered and clickable cell edges.
+        local index=tonumber(slot:match("(%d+)$"))-1
+        local origin=checkColumns==12 and 9 or 11
+        eq(at.x+inset.left,origin+(index%checkColumns)*41)
+        eq(at.y+inset.top,origin+(index//checkColumns)*38)
+        eq(at.w,37);eq(at.h,34);eq(visible.w,at.w);eq(visible.h,at.h)
+      end
+    end
+    probe.Draw=function(screen,body,owner,at)
+      realR.VisitChildren(screen,body,owner,at,countSlot,{allPages=true})
+      -- QQ UI parks a column outside its fixed frame. Check the binding
+      -- of these slots separately, without altering the actual clip.
+      realR.VisitChildren(screen,body,owner,at,checkEmbedded,{allPages=true,clip={x=0,y=0,w=4096,h=4096}})
+      return true
+    end
+    probe.DrawChildren=function(_,body,_,at)
+      eq(at.w>0 and at.h>0,true);countSlot(body.children[1])
+    end
+    local w,h=P.Size(name,plan,instance,probe,layout)
+    if currentSkin:lower()=="qqui-stock" and bar<=4 then
+      eq(P.CanDraw(name,plan,instance),true)
+      eq(#layout.absent,2);eq(layout.absent[1],11);eq(layout.absent[2],12)
+      for _,child in ipairs(layout.plan.children) do
+        if child.type=="SpellGem" or child.type=="InvSlot" and child.name:match("^HB_InvSlot") then
+          eq(P.Shown(name,child),false)
+        end
+      end
+    end
+    frame=frame+1
+    local ww,hh=P.Size(name,plan,instance,probe,layout)
+    eq(ww,w);eq(hh,h)
+    local box={x=0,y=0,w=layout.width,h=h-inset.top-inset.bottom,s=1}
+    eq(P.Draw(name,plan,instance,box,probe,layout),true)
+    for n=1,12 do eq(seen["HB_Button"..n],true)end
+    if bar==1 and currentSkin:lower()=="delta-stock" then
+      local old=settings["hud.perRow.HotButtonWnd"]
+      settings["hud.perRow.HotButtonWnd"]=11
+      frame=frame+1
+      checkColumns,seen=11,{}
+      w,h=P.Size(name,plan,instance,probe,layout)
+      eq(w,480);eq(#layout.absent,0)
+      box.w,box.h=w-inset.left-inset.right,h-inset.top-inset.bottom
+      eq(P.Draw(name,plan,instance,box,probe,layout),true)
+      for n=1,12 do eq(seen["HB_Button"..n],true)end
+      settings["hud.perRow.HotButtonWnd"]=old
+    end
+  end
+  local has=hs.UI.inventory.HasSlot
+  local function inspectCell(node)
+    if node.type=="InvSlot" and type(node.slot)=="string" then
+      local parent,index=node.slot:match("^inventory/Equip (%d+)/(%d+)$")
+      if parent then
+        local checked=false
+        hs.UI.inventory.HasSlot=function(slot,bag)
+          eq(slot,tonumber(parent));eq(bag,tonumber(index));checked=true;return true
+        end
+        items.DrawInvSlot=function(slot,bag)
+          eq(checked,true);eq(slot,tonumber(parent));eq(bag,tonumber(index));bagCells=bagCells+1
+        end
+        eq(P.DrawControl("InventoryWindow",node,{x=0,y=0,w=32,h=32},instance,probe),true)
+      end
+    end
+    for _,child in ipairs(node.children or {})do inspectCell(child)end
+  end
+  inspectCell(assert(realR.Resolve("InventoryWindow",instance)))
+  items.DrawInvSlot,hs.UI.inventory.HasSlot=drawItem,has
+  hs.UI.windows.ChildShown,settings["hud.perRow.HotButtonWnd2"],ui.IsMouseReleased=shown,columns,release
+end
 local matrix=0
 local cachePlan,cacheInstance
 for _,skin in ipairs(skins)do
@@ -875,6 +1227,37 @@ for _,skin in ipairs(skins)do
   local profile=originalDofile(root.."/ui/"..skin.."/lib/pack_profile.lua")
   local instance=realR.New(profile);local source=realR.Resolve("ItemDisplayWindow",instance)
   eq(source~=nil,true)
+  do
+    local shown=hs.UI.windows.ChildShown
+    hs.UI.windows.ChildShown=function()return nil end
+    local inventory=assert(realR.Resolve("InventoryWindow",instance))
+    local show=hs.UI.windows.Show
+    hs.UI.windows.Show=function()error("sizing opened a window")end
+    local w,h=P.Size("InventoryWindow",inventory,instance,realR)
+    eq(w,inventory.rect.w)
+    -- QQ UI omits two general slots. Its extra row keeps those reachable.
+    local search=skin=="default" or skin=="vert-stock" or skin=="wow-stock"
+    eq(h,inventory.rect.h+(skin=="qqui-stock" and 32 or search and 25 or 0))
+    if search then
+      eq(inventory.rect.h,500)
+      local _,again=P.Size("InventoryWindow",inventory,instance,realR)
+      eq(again,h)
+      local found=false
+      local adapter=setmetatable({Draw=function(screen,plan)
+        local nodes=plan.children[1].children[1].children
+        local button=nodes[#nodes]
+        eq(button.name,"Hailstone_AdvancedInventory");eq(button.text,"Find Item")
+        eq(button.rect.y,447);eq(button.rect.x,301)
+        eq(#nodes,#inventory.children[1].children[1].children+1)
+        found=true;return true
+      end},{__index=realR})
+      P.Draw("InventoryWindow",inventory,instance,{x=0,y=0,w=w,h=h,s=1},adapter)
+      eq(found,true)
+    end
+    hs.UI.windows.Show=show
+    hs.UI.windows.ChildShown=shown
+  end
+  inspectHotbars(instance)
   for _,dense in ipairs({false,true})do
     model=populated(dense)
     for _,width in ipairs({220,400,640})do for _,scale in ipairs({.75,1.5})do
@@ -1028,4 +1411,5 @@ local privateP=originalDofile(root.."/shared/source_presenters.lua")
 eq(privateP~=P,true);eq(privateP.context,private)
 eq(originalDofile(root.."/shared/source_presenters.lua"),privateP)
 dofile=originalDofile
-print("Source presenters: "..checks.." assertions passed; "..matrix.." populated item layouts across 20 skins")
+eq(embedded,101);eq(intersecting,96);eq(bagCells,400)
+print("Source presenters: "..checks.." assertions passed; "..matrix.." populated item layouts and 200 hotbars across 20 skins")

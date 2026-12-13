@@ -57,7 +57,7 @@ local function presenterCall(screen,fn,...)
   local previousScreen,previousOwner=B.PushPresenter(screen)
   local outerFrame=activeFrame
   if not outerFrame then
-    local getFrameCount=rawget(ui,"GetFrameCount")
+    local getFrameCount=rawget(ui,"MemoFrame") or rawget(ui,"GetFrameCount")
     if getFrameCount then activeFrame=getFrameCount() end
   end
   local ok,result=pcall(fn,...)
@@ -355,6 +355,21 @@ local function template(instance, reference, depth)
 end
 local function nodeTemplate(instance, node, role)
   local a,f = node.art or EMPTY, node.fields or EMPTY
+  -- SIDL Control.DrawTemplate is window chrome. A Button can additionally
+  -- declare its own state sprites, either inline or via Template. Do not let
+  -- the surrounding window hide those sprites (including currency decals).
+  if role=="Button" and node.type=="Button" then
+    local ref=a.drawTemplate
+    if not ref or ref=="" then ref=f.DrawTemplate end
+    local draw=ref and ref~="" and find(instance,"templates",ref)
+    if draw and draw.type=="WindowDrawTemplate" then
+      return template(instance,f.ButtonDrawTemplate) or template(instance,a.template),template(instance,ref)
+    end
+    -- A runtime-populated decal with no authored base (combat state, target
+    -- buffs) must not acquire the skin's generic text-button background.
+    if f.DecalSize and not f.ButtonDrawTemplate and (not a.template or a.template=="")
+        and (not ref or ref=="") then return EMPTY end
+  end
   local selected=template(instance,a.drawTemplate) or template(instance,f[role.."DrawTemplate"])
     or template(instance,a.template)
   if selected then return selected end
@@ -372,8 +387,15 @@ local function frame(entry, at)
   if at then return frames[clamp(math.floor(at)+1,1,#frames)] end
   if not truth(entry.cycle) or #frames==1 then return frames[1] end
   local total=0; for _, part in ipairs(frames) do total=total+math.max(1,number(part.duration,1000)) end
-  local clock=(ui.GetTime()*1000)%total
-  for _, part in ipairs(frames) do clock=clock-math.max(1,number(part.duration,1000)); if clock<0 then return part end end
+  local schedule=rawget(ui,"Clock") and rawget(ui,"RedrawIn")
+  local clock=((schedule and ui.Clock() or ui.GetTime())*1000)%total
+  for _, part in ipairs(frames) do
+    clock=clock-math.max(1,number(part.duration,1000))
+    if clock<0 then
+      if schedule then schedule(-clock/1000) end
+      return part
+    end
+  end
   return frames[#frames]
 end
 -- These local resources share the selected source's exact animation crops and
@@ -519,14 +541,15 @@ local function drawAnimation(instance, name, x, y, w, h, tint, at, fill, vertica
   if not name or name=="" or w<=0 or h<=0 then return false end
   local sprite=not at and instance.spriteFrames and instance.spriteFrames[name]
   if not sprite and type(name)~="string" then return false end
-  local clock=activeFrame or ui.GetFrameCount()
+  local clock=activeFrame or (rawget(ui,"MemoFrame") or ui.GetFrameCount)()
   local texture,u0,v0,u1,v1
   if not sprite then
     if not at and instance.index.portable==1 then sprite=packagedSprite(instance,name)
     else texture,u0,v0,u1,v1=resolveAnimation(instance,name,at,clock) end
   end
   if sprite then
-    if sprite.clock~=clock then refreshSprite(instance,sprite,clock) end
+    -- The image belongs to this frame, the deadline to each window using it.
+    if sprite.clock~=clock or sprite.cycle then refreshSprite(instance,sprite,clock) end
     texture,u0,v0,u1,v1=sprite.texture,sprite.u0,sprite.v0,sprite.u1,sprite.v1
   end
   if not texture then return false end
@@ -649,14 +672,14 @@ end
 local function paintFrame(instance,f,x,y,w,h,tint,scale,edgesOnly,quads)
   local any=false
   if quads then
-    local clock=activeFrame or ui.GetFrameCount()
+    local clock=activeFrame or (rawget(ui,"MemoFrame") or ui.GetFrameCount)()
     local r,g,b,a=drawTint(tint)
     local draw=ui.DrawImage
     for _,q in ipairs(quads) do
       local sprite=q[1]
       -- The cached instructions own relative geometry, never a lease that
       -- can be used on a later frame. Animation and atlas changes stay live.
-      if sprite.clock~=clock then refreshSprite(instance,sprite,clock) end
+      if sprite.clock~=clock or sprite.cycle then refreshSprite(instance,sprite,clock) end
       if sprite.texture then
         draw(sprite.texture,x+q[2],y+q[3],x+q[4],y+q[5],
           sprite.u0,sprite.v0,sprite.u1,sprite.v1,r,g,b,a)
@@ -731,14 +754,51 @@ function R.PaintHealthBox(instance, box, fraction, statusTint)
   ui.DrawRect(box.x,box.y,box.x+box.w,box.y+box.h,r,g,b,a,0,1)
 end
 
+-- The classic window backdrop repeats from the client origin. Crop each
+-- partial tile inside its own atlas cell. Repeating sampler UVs would pick
+-- up adjacent pictures when the packer puts a backdrop on a shared page.
+local function backdrop(instance,f,x,y,w,h,scale,tint)
+  local name=f.Background
+  if type(name)~="string" or name=="" or w<=0 or h<=0 then return false end
+  local entry=find(instance,"images",name)
+  if not entry or number(f.BackgroundDrawType)~=0 or find(instance,"animations",name) then
+    return drawAnimation(instance,name,x,y,w,h,tint)
+  end
+  local clock=activeFrame or (rawget(ui,"MemoFrame") or ui.GetFrameCount)()
+  local texture,tw,th,cell=image(instance,name,clock,entry)
+  if not texture or not tw or not th or tw<=0 or th<=0 then return false end
+  local u0,v0,u1,v1=spriteUV(instance,name,nil,tw,th,cell)
+  local r,g,b,a=drawTint(tint)
+  -- In the bundled templates small backdrops are flat fills or horizontal
+  -- scanlines. Both are constant across a row. Only the latter need repeats.
+  local dx,dy=tw*scale,th*scale
+  if tw<=32 and th<=32 then
+    dx=w
+    if name~="Background.tga" and name~="lines.tga" then dy=h end
+  end
+  if dx<=0 or dy<=0 or math.ceil(w/dx)*math.ceil(h/dy)>1024 then
+    dx,dy=w,h
+  end
+  for row=0,math.ceil(h/dy)-1 do
+    local top,dh=y+row*dy,math.min(dy,h-row*dy)
+    local bottomV=v0+(v1-v0)*dh/dy
+    for col=0,math.ceil(w/dx)-1 do
+      local left,dw=x+col*dx,math.min(dx,w-col*dx)
+      ui.DrawImage(texture,left,top,left+dw,top+dh,u0,v0,u0+(u1-u0)*dw/dx,bottomV,r,g,b,a)
+    end
+  end
+  return true
+end
+
 local function paintChrome(instance,box,f,scale,tint,alpha,background,opaque,frameOnly,backgroundOnly,drawBorder,
-                           titleHeight,cacheInline,sourceBackground)
+                           titleHeight,cacheInline,sourceBackground,insets)
   local x,y,w,h=box.x,box.y,box.w,box.h
   local any,framed=false,false
   -- Authored backdrops carry their own alpha. A palette underneath an actual
   -- source image makes clear and translucent windows opaque.
   if sourceBackground and not frameOnly and f then
-    any=drawAnimation(instance,f.Background,x,y,w,h,tint)
+    any=backdrop(instance,f,x+insets.left,y+insets.top,w-insets.left-insets.right,
+      h-insets.top-insets.bottom,scale,tint)
   end
   if not any and not frameOnly and w>0 and h>0 then
     local r,g,b,a
@@ -747,7 +807,7 @@ local function paintChrome(instance,box,f,scale,tint,alpha,background,opaque,fra
     ui.DrawRectFilled(x,y,x+w,y+h,r,g,b,(opaque and 0.97 or a)*alpha)
   end
   if f then
-    if not sourceBackground and not frameOnly then any=drawAnimation(instance,f.Background,x,y,w,h,tint) end
+    if not sourceBackground and not frameOnly then any=backdrop(instance,f,x,y,w,h,scale,tint) end
     if not backgroundOnly and drawBorder then
       framed=drawFrame(instance,f.Border,x,y,w,h,tint,scale,frameOnly,cacheInline)
       any=framed or any
@@ -795,7 +855,7 @@ end
 local chromeFontHeights={10,12,13,14,16,20}
 local titleParts={"Left","Middle","Right","TopLeft","Top","TopRight"}
 local fixedCaption={GroupWindow=true,ExtendedTargetWnd=true,BuffWindow=true,ShortDurationBuffWindow=true,
-  CastSpellWnd=true,HotButtonWnd=true}
+  CastSpellWnd=true,HotButtonWnd=true,InventoryWindow=true}
 local function chromeFont(plan,instance,override)
   local selected=number(override or (plan or {}).font,0)
   if not chromeFontHeights[selected] then selected=number((instance.style.fonts or {}).title,3) end
@@ -831,8 +891,12 @@ local function measureChrome(plan,instance,scale,override)
   local selectedFont,fontHeight=chromeFont(plan,instance,override)
   -- A short strip is ornament, not a request for seven-pixel text. Reserve a
   -- readable selected-font band; never enlarge or squash the strip itself.
-  if titleArtHeight>0 and not emptyCaption then titleHeight=math.max(titleArtHeight,(fontHeight+4)*scale) end
-  local result={left=left,right=right,top=math.max(top,titleHeight),bottom=bottom,
+  if titleArtHeight>0 and titleArtHeight<fontHeight*scale and not emptyCaption then titleHeight=(fontHeight+4)*scale end
+  -- The cap starts alongside the top side pieces, inside the border. In the
+  -- classic captures the close sprite has the same inset on wide and narrow
+  -- caps, independent of the length of the ornament.
+  local titleY=top
+  local result={left=left,right=right,top=titleY+titleHeight,bottom=bottom,titleY=titleY,
     titleHeight=titleHeight,titleArtHeight=titleArtHeight,titleFont=selectedFont,
     titleLeft=titleLeft,titleRight=titleRight,emptyCaption=emptyCaption}
   local close=windowFlag(plan,"Style_Closebox",false) and template(instance,f.CloseBox) or nil
@@ -842,9 +906,9 @@ local function measureChrome(plan,instance,scale,override)
       if emptyCaption then
         titleHeight=math.max(titleHeight,h)
         result.titleHeight=titleHeight
-        result.top=math.max(top,titleHeight)
+        result.top=titleY+titleHeight
       end
-      result.close={width=w,height=h,right=math.max(0,(titleRight-w)/2),top=math.max(0,(titleHeight-h)/2)}
+      result.close={width=w,height=h,right=right+7*scale,top=titleY+scale}
     end
   end
   return result
@@ -856,7 +920,7 @@ function R.ChromeInsets(plan,instance,scale,opts)
   if not memo then return measureChrome(plan,instance,scale,override) end
   -- These metrics depend on authored frame rectangles and font indices. The
   -- portable resource index is replaced on reload; scale/font are live inputs.
-  local frame=instance.index.portable~=1 and ui.GetFrameCount() or nil
+  local frame=instance.index.portable~=1 and (rawget(ui,"MemoFrame") or ui.GetFrameCount)() or nil
   -- Keep the normal design size and the effective screen scale separately.
   local key=scale==1 and "design" or "scaled"
   local entry=memo[key]
@@ -870,17 +934,18 @@ end
 local function paintCaption(title,outer,metrics,plan,opts,palette,alpha)
   title=tostring(title)
   local tw,th=ui.CalcTextSize(title)
-  local l=math.max(metrics.left,metrics.titleLeft)
+  local l=metrics.left+metrics.titleLeft
   local close=metrics.close
-  local r=math.max(metrics.right,metrics.titleRight,close and close.right+close.width or 0)
+  local r=math.max(metrics.right+metrics.titleRight,close and close.right+close.width or 0)
   local x=outer.x+l;local width=math.max(0,outer.w-l-r)
+  local y=outer.y+metrics.titleY
   local captionColor=opts.titleColor or (plan and plan.colors or EMPTY).Text
   local cr,cg,cb,ca
   if type(captionColor)=="table" then cr,cg,cb,ca=components(captionColor)
   else cr,cg,cb,ca=unpack(palette.text) end
-  ui.PushClipRect(x,outer.y,x+width,outer.y+metrics.titleHeight,true)
-  local ok,why=pcall(ui.DrawText,x+math.max(0,(width-tw)/2),
-    outer.y+math.max(0,(metrics.titleHeight-th)/2),cr,cg,cb,ca*alpha,title)
+  ui.PushClipRect(x,y,x+width,y+metrics.titleHeight,true)
+  local ok,why=pcall(ui.DrawText,math.max(x,outer.x+(outer.w-tw)/2),
+    y+math.max(0,(metrics.titleHeight-th)/2),cr,cg,cb,ca*alpha,title)
   ui.PopClipRect()
   if not ok then error(why,0) end
 end
@@ -894,9 +959,10 @@ function R.WindowChrome(plan,title,outer,instance,opts)
   local alpha=opts.alpha or 1
   local tint=alpha==1 and WHITE or {1,1,1,alpha}
   paintChrome(instance,outer,f,s,tint,alpha,opts.color,opts.opaque,windowFlag(plan,"Style_Transparent",false),false,
-    windowFlag(plan,"Style_Border",true),nil,true,not opts.color and not opts.opaque)
+    windowFlag(plan,"Style_Border",true),nil,true,not opts.color and not opts.opaque,metrics)
   if metrics.titleHeight>0 then
-    drawFrame(instance,f.Titlebar,outer.x,outer.y,outer.w,metrics.titleArtHeight,tint,s,nil,true)
+    drawFrame(instance,f.Titlebar,outer.x+metrics.left,outer.y+metrics.titleY,
+      math.max(0,outer.w-metrics.left-metrics.right),metrics.titleArtHeight,tint,s,nil,true)
     local close=metrics.close
     if close and opts.close~=false then
       local c=template(instance,f.CloseBox) or EMPTY
@@ -926,17 +992,26 @@ function R.Geometry(node,parent,measured)
   local s=parent.s or 1
   local x,y,w,h=number(n.x)*s,number(n.y)*s,number(n.w)*s,number(n.h)*s
   local e=a.explicit or EMPTY
-  if specified(e,f,"left","LeftAnchorOffset") then x=(a.leftToLeft==false and parent.w or 0)+number(a.left)*(a.leftToLeft==false and -s or s)
-  elseif a.leftToLeft==false then x=parent.w+x end
-  if specified(e,f,"top","TopAnchorOffset") then y=(a.topToTop==false and parent.h or 0)+number(a.top)*(a.topToTop==false and -s or s)
-  elseif a.topToTop==false then y=parent.h+y end
-  if specified(e,f,"right","RightAnchorOffset") or a.rightToLeft==false then
-    local right=(a.rightToLeft==false and parent.w or 0)+number(a.right)*(a.rightToLeft==false and -s or s)
-    w=right-x
+  -- Some skins keep stale offsets alongside a fixed Location/Size. Applying
+  -- those anchors to a non-stretching axis collapses entire rows (Vert songs)
+  -- or puts them outside the window (Sparxx gauges). Keep the previous anchor
+  -- fallback for unsized axes and 1x1 placeholders such as Nemesis TargetHP.
+  local fixed=f.AutoStretch==false and not (w==s and h==s)
+  if not fixed or w<=0 or truth(f.AutoStretchHorizontal) then
+    if specified(e,f,"left","LeftAnchorOffset") then x=(a.leftToLeft==false and parent.w or 0)+number(a.left)*(a.leftToLeft==false and -s or s)
+    elseif a.leftToLeft==false then x=parent.w+x end
+    if specified(e,f,"right","RightAnchorOffset") or a.rightToLeft==false then
+      local right=(a.rightToLeft==false and parent.w or 0)+number(a.right)*(a.rightToLeft==false and -s or s)
+      w=right-x
+    end
   end
-  if specified(e,f,"bottom","BottomAnchorOffset") or a.bottomToTop==false then
-    local bottom=(a.bottomToTop==false and parent.h or 0)+number(a.bottom)*(a.bottomToTop==false and -s or s)
-    h=bottom-y
+  if not fixed or h<=0 or truth(f.AutoStretchVertical) then
+    if specified(e,f,"top","TopAnchorOffset") then y=(a.topToTop==false and parent.h or 0)+number(a.top)*(a.topToTop==false and -s or s)
+    elseif a.topToTop==false then y=parent.h+y end
+    if specified(e,f,"bottom","BottomAnchorOffset") or a.bottomToTop==false then
+      local bottom=(a.bottomToTop==false and parent.h or 0)+number(a.bottom)*(a.bottomToTop==false and -s or s)
+      h=bottom-y
+    end
   end
   if (w==0 or h==0) and node.children and #node.children>0
       and (node.type=="Page" or node.type=="LayoutBox" or node.type=="TemplateContainer"
@@ -1066,11 +1141,11 @@ local visibilityNode={name="/visibility"}
 function R.TrackWindow(screen,shown,instance)
   if not screen then return end
   local record=state(instance,screen,visibilityNode)
-  local frame=ui.GetFrameCount()
-  -- Inherited presenters may return before calling HUD while hidden. A gap in
-  -- draws is therefore also an opening transition, without polling or changing
-  -- the model's visibility on behalf of its presenter.
-  if shown and (not record.shown or record.frame and frame>record.frame+1) then record.focusPending=true end
+  -- A kept window can go many frames between callbacks. Its edit control
+  -- checks ImGui's actual opening transition inside Begin. Only older clients
+  -- without that signal need the gap check for presenters that skip hidden HUDs.
+  local frame=not rawget(ui,"IsWindowAppearing") and ui.GetFrameCount() or nil
+  if shown and (not record.shown or frame and record.frame and frame>record.frame+1) then record.focusPending=true end
   if not shown then record.focusPending=false end
   record.shown=shown and true or false
   record.frame=frame
@@ -1097,9 +1172,11 @@ local function buttonStateArt(f,suffix,down,hover,enabled)
     or hover and buttonPart(f,"Flyby",suffix) or buttonPart(f,"Normal",suffix)
 end
 local function buttonArt(instance,node,box,hover,pressed,checked,enabled,tint,skipBackground,skipDecal,liveIcon)
-  local f=nodeTemplate(instance,node,"Button")
+  local f,chrome=nodeTemplate(instance,node,"Button")
   local down=pressed or checked
   local normal=enabled and not down and not hover
+  local fields=node.fields or EMPTY
+  local frame,scale=chrome and truth(fields.Style_Border) and chrome.Border,box.s or 1
   if not skipBackground then
     local base
     if normal then
@@ -1114,10 +1191,27 @@ local function buttonArt(instance,node,box,hover,pressed,checked,enabled,tint,sk
         if placeholder and truth(placeholder.grid) then base="A_InvSlot" end
       end
     end
-    if not R.Animation(instance,base,box,tint) then
+    local x,y,w,h=box.x,box.y,box.w,box.h
+    if chrome then
+      if not truth(fields.Style_Transparent) then
+        drawAnimation(instance,chrome.Background,x,y,w,h,tint)
+      end
+      local edges=frame and template(instance,frame)
+      if edges then
+        local l,r=natural(instance,edges.Left),natural(instance,edges.Right)
+        local _,t=natural(instance,edges.Top)
+        local _,b=natural(instance,edges.Bottom)
+        x,y=x+l*scale,y+t*scale
+        w,h=w-(l+r)*scale,h-(t+b)*scale
+      end
+    end
+    -- Decal-only and deliberately empty templates have no fill. Keep
+    -- fallbacks for missing assets, and for unskinned inherited widgets.
+    if w>0 and h>0 and (not f and not chrome or base and not drawAnimation(instance,base,x,y,w,h,tint)) then
       filled(box,pressed and instance.palette.border or instance.palette.background);border(box,instance.palette.border)
     end
   end
+  if frame then drawFrame(instance,frame,box.x,box.y,box.w,box.h,tint,scale,true,true) end
   if not skipDecal then
     local decal
     if normal then decal=f and f.NormalDecal
@@ -1294,7 +1388,7 @@ local function gaugeSprites(instance,art)
   return sprites
 end
 local function gaugeImage(instance,sprite,clock,x,y,width,height,r,g,b,a,fraction)
-  if sprite.clock~=clock then refreshSprite(instance,sprite,clock) end
+  if sprite.clock~=clock or sprite.cycle then refreshSprite(instance,sprite,clock) end
   if not sprite.texture then return false end
   local u1=sprite.u1
   if fraction and fraction<1 then
@@ -1306,7 +1400,7 @@ local function gaugeImage(instance,sprite,clock,x,y,width,height,r,g,b,a,fractio
 end
 local function horizontalGauge(instance,sprites,x,y,w,h,scale,fraction,tint,alpha,sections)
   if w<=0 or h<=0 then return end
-  local clock=activeFrame or ui.GetFrameCount()
+  local clock=activeFrame or (rawget(ui,"MemoFrame") or ui.GetFrameCount)()
   local center,width=x,w
   local left,right
   if sections then
@@ -1444,9 +1538,12 @@ function R.PaintGauge(screen,node,box,instance,live,options)
 end
 
 phases=function(instance,screen,node,box,click)
-  local rec=state(instance,screen,node);local now=ui.GetTime()
+  local rec=state(instance,screen,node)
+  local left,right=ui.IsItemClicked(ui.Mouse.Left),ui.IsItemClicked(ui.Mouse.Right)
+  if not (left or right or rec.left or rec.right) then return end
+  local now=ui.GetTime()
   local hovered=ui.IsItemHovered()
-  if ui.IsItemClicked(ui.Mouse.Left) then rec.left={start=now,tried=false} end
+  if left then rec.left={start=now,tried=false} end
   if rec.left then
     if not rec.left.tried and ui.IsMouseDown(ui.Mouse.Left) and now-rec.left.start>=0.35 then
       rec.left.tried=true;rec.left.made=click("leftheld",not hovered)==true
@@ -1456,7 +1553,7 @@ phases=function(instance,screen,node,box,click)
       rec.left=nil
     elseif not ui.IsMouseDown(ui.Mouse.Left) then rec.left=nil end
   end
-  if ui.IsItemClicked(ui.Mouse.Right) then rec.right={start=now,held=false};click("rightdown",false);consumeRight(instance) end
+  if right then rec.right={start=now,held=false};click("rightdown",false);consumeRight(instance) end
   if rec.right then
     if ui.IsMouseDown(ui.Mouse.Right) and not rec.right.held and now-rec.right.start>=0.5 then
       rec.right.held=true;click("rightheld",not hovered)
@@ -1528,6 +1625,35 @@ local function drawGem(instance,screen,node,box)
 end
 
 local hotCountLabel={font=1,fields={Style_RightJustify=true}}
+-- Classic centres each line separately. Cache the break between words for
+-- the current caption and font metrics, never the live button's state.
+local function hotCaption(instance,node,box,rec,label,tint)
+  if not label or label=="" then return end
+  ui.PushFont(font(instance,node))
+  local w,h=ui.CalcTextSize(label)
+  local r,g,b,a=components(tint or WHITE)
+  if w<=box.w or h*2>box.h or not label:find(" ",1,true) then
+    ui.DrawText(box.x+math.max(0,(box.w-w)/2),box.y+(box.h-h)/2,r,g,b,a,label)
+  else
+    if rec.caption~=label or rec.captionWidth~=w or rec.cellWidth~=box.w or rec.captionHeight~=h then
+      local split
+      for pos in label:gmatch("() +") do
+        if ui.CalcTextSize(label:sub(1,pos-1))>box.w then break end
+        split=pos
+      end
+      rec.caption,rec.captionWidth,rec.cellWidth,rec.captionHeight=label,w,box.w,h
+      rec.firstLine=split and label:sub(1,split-1) or label
+      rec.secondLine=split and label:sub(split+1):gsub("^ +","") or ""
+      rec.firstWidth=ui.CalcTextSize(rec.firstLine)
+      rec.secondWidth=ui.CalcTextSize(rec.secondLine)
+    end
+    local two=rec.secondLine~=""
+    local y=box.y+(box.h-(two and 2*h or h))/2
+    ui.DrawText(box.x+math.max(0,(box.w-rec.firstWidth)/2),y,r,g,b,a,rec.firstLine)
+    if two then ui.DrawText(box.x+math.max(0,(box.w-rec.secondWidth)/2),y+h,r,g,b,a,rec.secondLine) end
+  end
+  ui.PopFont()
+end
 local function drawHot(instance,screen,node,box)
   local child=B.Id(node)
   local rec=state(instance,screen,node)
@@ -1551,7 +1677,7 @@ local function drawHot(instance,screen,node,box)
     local r,g,b,a=1,1,1,info.iconAlpha or 1
     if tint then r,g,b,a=unpack(tint) end
     ui.DrawImage(info.tex,box.x,box.y,box.x+box.w,box.y+box.h,info.u0 or 0,info.v0 or 0,info.u1 or 1,info.v1 or 1,r,g,b,a)
-  else text(instance,node,box,info.label or "",info.social and info.color or nil) end
+  else hotCaption(instance,node,box,rec,info.label,info.social and info.color or nil) end
   if info.cooldown~=nil then
     local top=box.y+box.h*clamp(info.cooldown,0,1)
     cooldown(box,top,0,0,0,0.6)
@@ -1560,12 +1686,14 @@ local function drawHot(instance,screen,node,box)
     local top=box.y+box.h*(1-clamp(info.faceCooldown,0,1))
     cooldown(box,top,0,0,0,0.5)
   end
-  if info.overlay and info.overlay~="" then
+  local overlay=info.overlay
+  if (not overlay or overlay=="") and info.stackCount then overlay=tostring(info.stackCount) end
+  if overlay and overlay~="" then
     text(instance,hotCountLabel,
-      rect(box.x,box.y+math.max(0,box.h-14*box.s),box.w,14*box.s),info.overlay)
+      rect(box.x,box.y+math.max(0,box.h-14*box.s),box.w,14*box.s),overlay,WHITE)
   end
   local key=B.Call("windows","Text",targetScreen,targetId)
-  if key and key~="" then text(instance,hotCountLabel,box,key,instance.palette.disabled) end
+  if key and key~="" then text(instance,hotCountLabel,box,key,WHITE,nil,-4*box.s,box.s) end
   local tip=info.tooltip or info.label
   if ui.IsItemClicked(ui.Mouse.Left) then rec.dragged=false end
   if enabled and pressed and B.Drag(targetScreen,rec.dragNode) then rec.dragged=true end
@@ -1676,9 +1804,11 @@ local function drawEdit(instance,screen,node,box)
   local behavior=B.Input(screen,node)
   if behavior and behavior.capacity then capacity=behavior.capacity end
   if behavior and behavior.focusOnOpen then
-    local window=state(instance,screen,{name="/visibility"})
+    local window=state(instance,screen,visibilityNode)
     if window.shown==nil then window.shown=true;window.focusPending=true end
-    if window.focusPending then ui.SetKeyboardFocusHere();window.focusPending=false end
+    if window.focusPending or rawget(ui,"IsWindowAppearing") and ui.IsWindowAppearing() then
+      ui.SetKeyboardFocusHere();window.focusPending=false
+    end
   end
   if truth(f.Style_Multiline) or truth(f.Multiline) then
     value,changed=ui.InputTextMultiline("##edit:"..B.Id(node),current,capacity,box.w,box.h,
@@ -2109,6 +2239,38 @@ local function dividers(instance,screen,node,box,flow,vertical,record)
     elseif record.divider and record.divider.index==n and not ui.IsMouseDown(ui.Mouse.Left) then record.divider=nil end
   end
 end
+local function tabHeader(node,s)
+  local f=node.fields or EMPTY
+  if f.ShowTabs~=nil and not truth(f.ShowTabs) then return 0 end
+  return math.max(0,number(f.TabHeight,22)*s)
+end
+
+-- The active inventory page starts two design pixels below the tab strip.
+-- Its side strips move left and right anchors inward by their own widths.
+-- QQ's empty frame only defines a dummy left edge. Graphite replaces the
+-- border with a full nested pane starting at the raised tab seam instead.
+-- Share these coordinates with the slot coverage and hit-test traversal.
+local function inventoryContent(instance,node,box,out)
+  local fields=node.fields or EMPTY
+  local s=box.s or 1
+  local left,right,top,bottom=0,0,0,0
+  if node.type=="TabBox" and B.Id(node)=="IW_Subwindows" and tabHeader(node,s)>0 then
+    local page=template(instance,fields.PageBorderTemplate) or EMPTY
+    left,right=natural(instance,page.Left)*s,natural(instance,page.Right)*s
+    if left==0 or right==0 then left,right=0,0 end
+    top=fields.PageBorderTemplate=="Page_Border_Null" and -2*s or 2*s
+  elseif node.type=="Screen" and truth(fields.Style_Border) then
+    local window=template(instance,fields.DrawTemplate or (node.art or EMPTY).drawTemplate)
+    if not window or not window.Border then return box end
+    local m=R.ChromeInsets(node,instance,s)
+    left,right,top,bottom=m.left,m.right,m.top,m.bottom
+  else return box end
+  local client=out or {}
+  client.x,client.y,client.s=box.x+left,box.y+top,s
+  client.w,client.h=math.max(0,box.w-left-right),math.max(0,box.h-top-bottom)
+  return client
+end
+
 -- Private presenter traversal: use actual flow/anchors and ancestor clipping,
 -- without painting, creating input items, or dispatching control actions.
 function R.VisitChildren(screen,plan,instance,box,visit,opts)
@@ -2161,8 +2323,9 @@ function R.VisitChildren(screen,plan,instance,box,visit,opts)
           local pages=n.children or{}
           local function pageChildren(page)
             if only and not only[page] then return end
-            local header=number((n.fields or{}).TabHeight,22)*r.s
+            local header=tabHeader(n,r.s)
             local body={x=r.x,y=r.y+header,w=r.w,h=math.max(0,r.h-header),s=r.s}
+            if screen=="InventoryWindow" then inventoryContent(instance,n,body,body) end
             local cy=math.max(visible.y,body.y)
             local bottomEdge=math.min(visible.y+visible.h,body.y+body.h)
             if bottomEdge>cy then walk(page,body,{x=visible.x,y=cy,w=visible.w,h=bottomEdge-cy,s=r.s},depth+1)end
@@ -2172,9 +2335,13 @@ function R.VisitChildren(screen,plan,instance,box,visit,opts)
           else
             local picked=B.Call("windows","TabPage",screen,B.Id(n))
             if picked==nil then picked=state(instance,screen,n).page or 0 end
-            if pages[picked+1]then pageChildren(pages[picked+1])end
+            local page=pages[picked+1] or pages[1]
+            if page then pageChildren(page) end
           end
-        elseif nested then walk(n,r,visible,depth+1)end
+        elseif nested then
+          local inner=screen=="InventoryWindow" and inventoryContent(instance,n,r) or r
+          walk(n,inner,visible,depth+1)
+        end
       end
     end
     if scratch then releasePlacements() end
@@ -2343,46 +2510,203 @@ local function children(instance,screen,node,box)
   dividers(instance,screen,node,box,flow,vertical,record)
   releasePlacements()
 end
+-- A host without a resident role atlas can return A_TargetRoleIcon#n in
+-- place of a cell. Portable plans omit grid sheets. The stock role grid in
+-- EQUI_Animations is vertical, four columns of eight 16-pixel cells. Use
+-- only that known layout from the player's files, never the whole sheet.
+local roleSheet={path="uifiles/default/TargetRole.tga"}
+local function roleCell(instance,value,x,y,w,h)
+  local index=tonumber(value:match("^A_TargetRoleIcon#(%d%d?)$"))
+  if not index or index>=32 then
+    emit(instance,"role-index","Unsupported extended target role cell")
+    return
+  end
+  local clock=activeFrame or (rawget(ui,"MemoFrame") or ui.GetFrameCount)()
+  local texture,tw,th=image(instance,"A_TargetRoleIcon",clock,roleSheet)
+  if not texture then return end
+  if tw~=64 or th~=128 then
+    emit(instance,"role-grid","Unsupported extended target role sheet dimensions")
+    return
+  end
+  local col,row=index//8,index%8
+  ui.DrawImage(texture,x,y,x+w,y+h,col/4,row/8,(col+1)/4,(row+1)/8,1,1,1,1)
+end
 paintDynamicArt=function(instance,screen,node,box,part,value,u0,v0,u1,v1)
   if value==false then return true end -- the model explicitly draws nothing
   if value==nil then return false end
   local x,y,w,h=box.x,box.y,box.w,box.h
   if part=="decal" then x,y,w,h=decalRect(node,box) end
   if w<=0 or h<=0 then return true end
-  if type(value)=="string" then drawAnimation(instance,value,x,y,w,h,B.Color(screen,node,part,instance.controlTint));return true end
+  if type(value)=="string" then
+    if screen=="ExtendedTargetWnd" and part=="decal" and value:find("A_TargetRoleIcon#",1,true)==1 then
+      roleCell(instance,value,x,y,w,h)
+    else drawAnimation(instance,value,x,y,w,h,B.Color(screen,node,part,instance.controlTint)) end
+    return true
+  end
   ui.DrawImage(value,x,y,x+w,y+h,u0 or 0,v0 or 0,u1 or 1,v1 or 1,1,1,1,1)
   return true
 end
 dynamicArt=function(instance,screen,node,box,part)
   return paintDynamicArt(instance,screen,node,box,part,B.Call("windows","ChildArt",screen,B.Id(node),part))
 end
+local function measureTab(instance,tab,page,s,revision,stripFace)
+  local f=page.fields or EMPTY
+  local icon=f.TabIcon~="" and f.TabIcon or nil
+  local active=f.TabIconActive~="" and f.TabIconActive or icon
+  local caption=f.TabText
+  if not caption or caption=="" then
+    caption=page.text and page.text~="" and page.text or (not active and page.item) or ""
+  end
+  local face=stripFace or font(instance,page)
+  if revision and tab.revision==revision and tab.face==face and tab.caption==caption
+      and tab.s==s and tab.icon==icon and tab.active==active then return end
+  tab.s,tab.revision,tab.face,tab.caption,tab.icon,tab.active=s,revision,face,caption,icon,active
+  tab.tw,tab.th,tab.limit,tab.label,tab.labelWidth=0,0,nil,nil,nil
+  if caption~="" then
+    ui.PushFont(face);tab.tw,tab.th=ui.CalcTextSize(caption);ui.PopFont()
+  end
+  local iw=natural(instance,icon)
+  local aw=natural(instance,active)
+  tab.iconWidth=math.max(iw,aw)*s
+  tab.content=tab.tw+tab.iconWidth+(tab.tw>0 and tab.iconWidth>0 and 2*s or 0)
+end
+local function fitInventoryTab(tab)
+  local limit=tab.w-8*tab.s
+  if tab.limit==limit then return end
+  tab.limit=limit
+  local label=tab.caption
+  if tab.content<=limit or label=="" then
+    tab.label,tab.labelWidth=label,tab.tw
+    return
+  end
+  -- The classic client shortens a caption with three periods. Measure only
+  -- on resize or font/text changes and keep the full name for the tooltip.
+  ui.PushFont(tab.face)
+  local cut=#label
+  local width
+  repeat
+    while cut>0 and label:byte(cut)>=128 and label:byte(cut)<192 do cut=cut-1 end
+    cut=math.max(0,cut-1)
+    tab.label=label:sub(1,cut).."..."
+    width=ui.CalcTextSize(tab.label)
+  until cut==0 or width<=limit-(tab.content-tab.tw)
+  ui.PopFont()
+  tab.labelWidth=width
+end
+local function paintTab(instance,node,page,tab,selected,frame)
+  local label=tab.label or tab.caption
+  local offset=tab.label and not selected and 2*tab.s or 0
+  local content=tab.content-tab.tw+(tab.labelWidth or tab.tw)
+  -- Null frame templates are intentional, notably on icon-only hotbar tabs.
+  if frame then drawFrame(instance,frame,tab.x,tab.y+offset,tab.w,tab.h-offset,WHITE,tab.s)
+  else buttonArt(instance,node,tab,tab.hover,tab.pressed,selected,true) end
+  local x=tab.x+math.max(0,(tab.w-content)/2)
+  ui.PushClipRect(tab.x,tab.y,tab.x+tab.w,tab.y+tab.h,true);drawClipDepth=drawClipDepth+1
+  local icon=selected and tab.active or tab.icon
+  if icon then
+    local w,h=natural(instance,icon)
+    w,h=w*tab.s,h*tab.s
+    drawAnimation(instance,icon,x+(tab.iconWidth-w)/2,tab.y+(tab.h-h)/2,w,h,WHITE)
+  end
+  if label~="" then
+    local colors=page.colors or EMPTY
+    local c=selected and colors.TabTextActiveColor or colors.TabTextColor or instance.palette.text
+    local r,g,b,a=components(c)
+    ui.PushFont(tab.face)
+    ui.DrawText(x+tab.content-tab.tw,tab.y+(tab.h-tab.th)/2+offset,r,g,b,a,label)
+    ui.PopFont()
+  end
+  ui.PopClipRect();drawClipDepth=drawClipDepth-1
+  if tab.hover and (label~=tab.caption or tab.content>tab.w) and tab.caption~="" then ui.SetTooltip(tab.caption) end
+end
+local function inventoryPageFrame(instance,record,reference,body,selected)
+  local f=template(instance,reference)
+  if not f or not f.Top or not f.TopLeft or not f.TopRight then return false end
+  -- The page's top edge joins the two bottom caps of the raised tab.
+  -- Keep the page controls at their authored origin beneath the header.
+  local s=body.s
+  local _,height=natural(instance,f.Top)
+  if height<=0 then return false end
+  if record.pageFrame~=f then
+    record.pageFrame=f
+    record.openFrame=setmetatable({Top=false},{__index=f})
+  end
+  local y=body.y-2*s
+  drawFrame(instance,record.openFrame,body.x,y,body.w,body.h+2*s,WHITE,s,false,true)
+  local left=body.x+natural(instance,f.TopLeft)*s
+  local right=body.x+body.w-natural(instance,f.TopRight)*s
+  local join=selected.x+selected.w
+  if selected.x>left then drawAnimation(instance,f.Top,left,y,selected.x-left,height*s,WHITE) end
+  if join<right then drawAnimation(instance,f.Top,join,y,right-join,height*s,WHITE) end
+  return true
+end
 local function drawTabs(instance,screen,node,box)
   local record=state(instance,screen,node)
-  local hostPage=B.Call("windows","TabPage",screen,B.Id(node))
-  local picked=hostPage~=nil and hostPage or record.page or 0
-  local pages=node.children or {};local f=node.fields or {};local header=number(f.TabHeight,22)*box.s
-  local x=box.x
-  for n,page in ipairs(pages) do
-    local caption=(page.text and page.text~="") and page.text or (page.fields or {}).TabText or page.item or tostring(n)
-    ui.PushFont(font(instance,page));local width=ui.CalcTextSize(caption);ui.PopFont();width=math.max(32*box.s,width+20*box.s)
-    local tab=rect(x,box.y,math.min(width,box.x+box.w-x),header);tab.s=box.s
-    if tab.w>0 then
-      local clicked,hover,pressed=hit("##tab:"..B.Id(node)..":"..n,tab,true)
-      buttonArt(instance,node,tab,hover,pressed,n-1==picked,true);text(instance,page,tab,caption)
+  local id=B.Id(node)
+  local picked=B.Call("windows","TabPage",screen,id) or record.page or 0
+  local pages,f=node.children or EMPTY,node.fields or EMPTY
+  if #pages==0 then return end
+  -- The host can retain a page number belonging to another skin.
+  if not pages[picked+1] then picked=0 end
+  local s=box.s or 1
+  local header=tabHeader(node,s)
+  local inventory=screen=="InventoryWindow" and id=="IW_Subwindows" and header>0
+  if header>0 then
+    local tabs=record.tabs
+    if not tabs then tabs={};record.tabs=tabs end
+    local revision=ui.GetIO().fontRevision
+    local fixed=number(f.TabWidth)*s
+    -- Inventory uses one strip font even where individual pages choose
+    -- different fonts (IB and Graphite). The 1x captures show equal slots
+    -- between 8-pixel shoulders, with no per-caption minimum or padding.
+    local face=inventory and font(instance,node)
+    local inset=inventory and math.min(8*s,box.w/4) or 0
+    local available=box.w-2*inset
+    if inventory and fixed<=0 then fixed=available/#pages end
+    local width=0
+    for n,page in ipairs(pages) do
+      local tab=tabs[n]
+      if not tab then tab={id="##tab:"..id..":"..n};tabs[n]=tab end
+      measureTab(instance,tab,page,s,revision,face)
+      tab.width=fixed>0 and fixed or math.max(32*s,tab.content+20*s)
+      width=width+tab.width
+    end
+    -- Keep every page reachable on narrow windows. Resolve the click before
+    -- painting so only the newly selected title uses the active art and tint.
+    local fit=math.min(1,available/width)
+    local x=box.x+inset
+    for n=1,#pages do
+      local tab=tabs[n]
+      tab.x,tab.y,tab.w,tab.h=x,box.y,tab.width*fit,header
+      local nextX=x+tab.w
+      if inventory then
+        tab.x=math.floor(x+1e-6)
+        tab.w=math.floor(nextX+1e-6)-tab.x
+        fitInventoryTab(tab)
+      end
+      local clicked
+      clicked,tab.hover,tab.pressed=hit(tab.id,tab,true)
       if clicked then
-        B.Call("windows","SetTabPage",screen,B.Id(node),n-1)
+        B.Call("windows","SetTabPage",screen,id,n-1)
         record.page=n-1;picked=n-1
       end
+      x=nextX
     end
-    x=x+width
+    local frame=template(instance,f.TabBorderTemplate) and f.TabBorderTemplate
+    for n,page in ipairs(pages) do paintTab(instance,node,page,tabs[n],n-1==picked,frame) end
   end
   local page=pages[picked+1]
-  if page then
-    local body={x=box.x,y=box.y+header,w=box.w,h=math.max(0,box.h-header),s=box.s}
-    -- Page Location/Size are already relative to the tab's client in the authored plan.
-    R.PaintControl(screen,page,body,instance)
-    children(instance,screen,page,body)
+  local body=record.body
+  if not body then body={};record.body=body end
+  body.x,body.y,body.w,body.h,body.s=box.x,box.y+header,box.w,math.max(0,box.h-header),s
+  -- Keep the presenter's client dimensions. The source page background
+  -- belongs behind the page frame, and the controls in front of both.
+  R.PaintControl(screen,page,body,instance)
+  if f.PageBorderTemplate and not (inventory and inventoryPageFrame(instance,record,f.PageBorderTemplate,body,record.tabs[picked+1])) then
+    drawFrame(instance,f.PageBorderTemplate,body.x,body.y,body.w,body.h,WHITE,s)
   end
+  if inventory then inventoryContent(instance,node,body,body) end
+  children(instance,screen,page,body)
 end
 
 local function controlEvents(instance,screen,node,box)
@@ -2441,7 +2765,13 @@ local function paintNode(instance,screen,node,box)
     local a=node.art or {};R.Frame(instance,a.template~="" and a.template or a.drawTemplate,box,WHITE,box.s)
   elseif kind=="Screen" or kind=="Page" then
     R.PaintControl(screen,node,box,instance)
-    children(instance,screen,node,box)
+    local inner=box
+    if screen=="InventoryWindow" and kind=="Screen" and truth((node.fields or EMPTY).Style_Border) then
+      local record=state(instance,screen,node)
+      if not record.inner then record.inner={} end
+      inner=inventoryContent(instance,node,box,record.inner)
+    end
+    children(instance,screen,node,inner)
   else children(instance,screen,node,box) end
   if B.AfterControl then B.AfterControl(screen,node,box,instance,R) end
 end
@@ -2485,8 +2815,15 @@ function R.PaintControl(screen,node,box,instance,options)
       if enabled==nil then enabled=liveEnabled end
       if checked==nil then checked=liveChecked end
     end
+    -- Row presenters own input. The live role cell still belongs to the
+    -- host, including false to hide it and nil to retain the authored decal.
+    local decal,u0,v0,u1,v1
+    if kind=="Button" and not options.skipDecal then
+      decal,u0,v0,u1,v1=B.Call("windows","ChildArt",screen,B.Id(node),"decal")
+    end
     buttonArt(instance,node,box,options.hovered==true,options.active==true,checked,enabled,options.tint,
-      false,options.skipDecal==true)
+      false,options.skipDecal==true or decal~=nil,decal and type(decal)~="string")
+    if decal then paintDynamicArt(instance,screen,node,box,"decal",decal,u0,v0,u1,v1) end
     if options.caption~=nil then text(instance,node,box,options.caption,options.tint) end
   elseif kind=="StaticAnimation" or kind=="StaticTintedBlendAnimation" then
     if not options.skipDecal then

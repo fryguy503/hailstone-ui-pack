@@ -625,6 +625,26 @@ do
   equal(#events("button"),0)
 end
 
+-- Skipping the Lua callback while the host replays a visible window is not a close.
+do
+  local oldFrame=ui.GetFrameCount
+  ui.MemoFrame=oldFrame
+  ui.GetFrameCount=function()error("a memo key must not subscribe to every frame")end
+  ui.IsWindowAppearing=function()return S.appearing end
+  local original=M
+  M=dofile("shared/status_presenters.lua")
+  for _,reopened in ipairs({false,true})do
+    reset();local p=plan();p.children={node("Button","Buff0")};local inst=instance()
+    S.buffs['BuffWindow:Buff0']={11,100000,"Ward",true};S.right=true
+    M.Draw("BuffWindow",p,inst,{x=0,y=0,w=100,h=50,s=1},R)
+    S.right=false;S.frame=14;S.choice="Remove";S.appearing=reopened
+    M.Draw("BuffWindow",p,inst,{x=0,y=0,w=100,h=50,s=1},R)
+    equal(#events("button"),reopened and 0 or 1)
+  end
+  ui.MemoFrame,ui.GetFrameCount,ui.IsWindowAppearing=nil,oldFrame,nil
+  M,hailstone_skin_status_presenters=original,original
+end
+
 -- Delta's source Group window contains real inventory slots; reuse the complete item interaction helper.
 do
   reset();local original=dofile

@@ -60,6 +60,80 @@ local function decorate(callback)
   end
 end
 
+-- Some clients reserve the binding draft and synchronous layout flush for
+-- built-in packs. The live bar still exposes its ordinary per-option edits.
+-- Offer those only in the Modern body, where all these controls take effect.
+local barOptions={
+  {"grid","Show empty buttons"},{"actionText","Action names"},{"counts","Stack counts"},
+  {"frame","Bar frame"},{"borders","Button borders"},{"slotBackground","Slot backgrounds"},
+  {"zoom","Zoom icons"},{"tooltip","Tooltips"},
+}
+local pageOptions={
+  {"defaultPage","Starting page"},{"shiftPage","Shift"},{"ctrlPage","Ctrl"},{"altPage","Alt"},
+  {"combatPage","In combat"},{"petPage","With pet"},
+}
+local function slider(label,value,minimum,maximum)
+  ui.SetNextItemWidth(160)
+  local nextValue,changed=ui.SliderInt(label,value,minimum,maximum)
+  if changed then return nextValue end
+end
+local function paging(api,index)
+  local rules=api.Paging(index)
+  if not rules then return end
+  local changed=false
+  ui.TextDisabled("Zero disables a page override")
+  for _,field in ipairs(pageOptions) do
+    local key=field[1]
+    local value=slider(field[2],rules[key],key=="defaultPage" and 1 or 0,10)
+    if value then rules[key],changed=value,true end
+  end
+  if changed then
+    local why=api.SetPaging(index,rules)
+    if why then ui.TextDisabled(why) end
+  end
+end
+function context.hotbarMenu(screen)
+  local index=screen=="HotButtonWnd" and 1 or tonumber(screen:match("^HotButtonWnd(%d+)$"))
+  if not index or index<1 or index>10 then return end
+  local state=rawget(_G,"modernHotbarManagerState")
+  if not state or state.mode or not state.bar or not state.update or not state.hardLocked then return end
+  if not ui.BeginMenu("Modern hotbar options") then return end
+  local bar,api=state.bar(index),API.hotbars
+  local canSet=api and api.SetSetting
+  if state.hardLocked(index) then
+    ui.TextDisabled("Unlock layout to change button geometry")
+  else
+    local count=slider("Visible buttons",bar.count,1,12)
+    if count then state.update(index,"count",count) end
+    local gap=slider("Button spacing",bar.gap,0,16)
+    if gap then state.update(index,"gap",gap) end
+    if ui.MenuItem("Reverse buttons",bar.flipSlots) then state.update(index,"flipSlots",not bar.flipSlots) end
+    if ui.MenuItem("Reverse rows",bar.flipRows) then state.update(index,"flipRows",not bar.flipRows) end
+    if canSet then
+      local scale=slider("Button size (%)",bar.scale,40,175)
+      if scale then api.SetSetting(index,"PercentSize",scale) end
+      if ui.MenuItem("Page buttons",bar.spinner) then api.SetSetting(index,"ShowSpinner",not bar.spinner) end
+    end
+  end
+  if canSet and ui.MenuItem("Key labels",bar.keys) then api.SetSetting(index,"ShowKeyMap",not bar.keys) end
+  for _,field in ipairs(barOptions) do
+    local key=field[1]
+    if bar[key]~=nil and ui.MenuItem(field[2],bar[key]) then state.update(index,key,not bar[key]) end
+  end
+  if state.rangeCues and state.settings and state.setGlobal and ui.BeginMenu("Out of range (all bars)") then
+    local selected=state.settings().rangeCue
+    for _,cue in ipairs(state.rangeCues) do
+      if ui.MenuItem(cue,cue==selected) then state.setGlobal("rangeCue",cue) end
+    end
+    ui.EndMenu()
+  end
+  if api and api.Paging and api.SetPaging and ui.BeginMenu("Automatic paging") then
+    paging(api,index)
+    ui.EndMenu()
+  end
+  ui.EndMenu()
+end
+
 local registrar=ui.window
 local previous=context.menuImporting
 context.menuImporting=true

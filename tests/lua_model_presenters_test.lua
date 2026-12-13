@@ -159,6 +159,31 @@ M.Draw("Bag1",container,instance,{x=0,y=0,w=300,h=220,s=1},R)
 last=calls[#calls];eq(last[1],"draw")
 local tile=last[3].children[3];eq(#tile.children,12);eq(tile.children[1].name,"Container_Slot:0")
 eq(#container.children[3].children,0)
+-- Per-slot hosts and legacy numbered hosts must address the exact bag,
+-- including the last bank slots. The layout name is never an action target.
+do
+  local old=hs.UI.inventory.BagSlotClick
+  for prefix,count in pairs({Bag=36,Pack=10,BankPack=24,SharedBankPack=2}) do
+    for n=1,count do
+      local name=prefix..n
+      eq(B.Template(name),"ContainerWindow");check(M.Handles(name))
+      check(M.CanDraw(name,container,instance))
+      local clicks=0
+      hs.UI.inventory.BagSlotClick=function(target,slot,phase,outside)
+        eq(target,name);eq(slot,2);eq(phase,"rightheld");eq(outside,false)
+        clicks=clicks+1;return true
+      end
+      check(B.ItemClick(name,node("InvSlot","Container_Slot:2"),"rightheld"))
+      eq(clicks,1)
+    end
+    eq(M.Handles(prefix.."0"),false)
+    eq(M.Handles(prefix..(count+1)),false)
+  end
+  eq(B.Template("WorldContainer"),"ContainerWindow")
+  eq(B.Template("SpellDisplayWindow#6"),"SpellDisplayWindow")
+  eq(B.Template("PackPreview"),"PackPreview")
+  hs.UI.inventory.BagSlotClick=old
+end
 local property=plan({node("Combobox","REPW_Price_Combobox"),node("Button","REPW_Purchase_Button")})
 eq(M.CanDraw("RealEstatePurchaseWnd",property,instance),true)
 M.Draw("RealEstatePurchaseWnd",property,instance,{x=0,y=0,w=300,h=220,s=1},R)
@@ -206,6 +231,10 @@ do
     skin=name
     local profile=original(root.."/ui/"..skin.."/lib/pack_profile.lua")
     local live=actual.New(profile);local source=actual.Resolve("ContainerWindow",live);check(source)
+    for _,screen in ipairs({"Pack1","Pack10","BankPack24","SharedBankPack2","WorldContainer","Bag36"}) do
+      eq(actual.Resolve(screen,live),source)
+    end
+    eq(actual.Resolve("SpellDisplayWindow#6",live),actual.Resolve("SpellDisplayWindow",live))
     local slotHeight
     local function slotPrototype(n)
       if n.name=="Container_Slot"then slotHeight=n.rect.h end
@@ -367,7 +396,7 @@ do
   live=true
   R.Draw=function()return true end
   check(M.Draw("Bag1",container,instance,{x=0,y=0,w=300,h=220,s=1},R)) -- scope recovered after the error
-  for _,screen in ipairs({"Bag36","WorldContainer"})do
+  for _,screen in ipairs({"Bag36","WorldContainer","Pack10","BankPack24","SharedBankPack2"})do
     live=true;open={name="Last container",count=10,slot=-1,combine=true}
     M.Size(screen,container,instance,R)
     hs.UI.windows.ClickChild=function()clickCount=clickCount+1;open=nil;live=false;return true end

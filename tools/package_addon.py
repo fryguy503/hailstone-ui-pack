@@ -336,7 +336,7 @@ def main():
             (ROOT / "hailstone-addon.txt").write_bytes(manifest.read_bytes())
         print(manifest)
         print(archive)
-        print("Unsigned local preview. Publish the manifest and matching archive together to install from a release.")
+        print("Unsigned package. Publish the manifest and matching archive together to install from a release.")
     except (OSError, ValueError) as error:
         parser.exit(1, f"Package failed: {error}\n")
 

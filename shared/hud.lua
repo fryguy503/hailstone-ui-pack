@@ -25,6 +25,28 @@ local function presentationPath(screen,path,reason)
   end
 end
 local nativeWindow=base.Window
+-- Modern's menu and Escape handling both use opts.onClose, including a
+-- bag's Done action. Leave that callback in place and omit only the extra
+-- X that hud.Window would paint on top of the authored close control.
+local closeX=base.CloseX
+local sourceCloses=setmetatable({},{__mode="k"})
+if closeX then
+  function base.CloseX(id,x,y,size,close,...)
+    if id=="##hudclose" and sourceCloses[close] then return end
+    return closeX(id,x,y,size,close,...)
+  end
+end
+local ownsBodies=not context.privateOwner
+local setting=ownsBodies and (base.T and base.T.Setting or rawget(ui,"GetSetting"))
+local modernKeys,modernCount={},0
+local function modernKey(screen)
+  local key=modernKeys[screen]
+  if not key then
+    key="hud.modernLayout."..screen
+    if modernCount<192 then modernKeys[screen]=key;modernCount=modernCount+1 end
+  end
+  return key
+end
 local source
 do
   local ok,result=pcall(dofile,"lib/pack_source_presenters.lua")
@@ -103,7 +125,8 @@ local function drawSource(scratch,screen,title,appearance,presenter,options,opts
   local outer=scratch.outer
   outer.x,outer.y,outer.w,outer.h,outer.s=x,y,w,h,sourceScale
   local insets=R.ChromeInsets(appearance,instance,sourceScale)
-  local close=insets.close
+  local closable=opts.onClose~=nil or options.closable~=false
+  local close=closable and insets.close
   local hovered,pressed,clicked=false,false,false
   if close then
     local cx,cy=x+w-close.right-close.width,y+close.top
@@ -111,14 +134,15 @@ local function drawSource(scratch,screen,title,appearance,presenter,options,opts
     hovered,pressed=ui.IsItemHovered(),ui.IsItemActive()
   end
   local chrome=scratch.chrome
+  chrome.close=closable
   chrome.closeHovered,chrome.closePressed=hovered,pressed
   ui.PushClipRect(x,y,x+w,y+h,false)
   local chromeOk,chromeError=pcall(R.WindowChrome,appearance,title,outer,instance,chrome)
   ui.PopClipRect()
   if not chromeOk then error(chromeError,0) end
   if clicked then
-    if options.onClose then options.onClose() else API.windows.Show(screen,false) end
-    current(true)
+    if opts.onClose then opts.onClose()
+    else API.windows.Show(screen,false);current(true) end
     return -- close may destroy or reassign the model before its body runs
   end
   if not current() or opts.rolled then return end
@@ -198,13 +222,29 @@ local function newAdapter(screen)
     return x,y
   end
   function a.menu(...)
-    if a.options.menu then a.options.menu(...) end
-    if a.hasBody and ui.MenuItem("Client tools...") then source.OpenTools(screen) end
+    if a.originalMenu then a.originalMenu(...) end
+    if a.key and ui.MenuItem("Use Modern layout",a.modern) then
+      ui.SetSetting(a.key,a.modern and "" or "1")
+    end
+    if a.modern then
+      if context.hotbarMenu then context.hotbarMenu(screen) end
+    elseif a.hasBody and ui.MenuItem("Client tools...") then source.OpenTools(screen) end
   end
   function a.current(closed)
     if closed or a.hostShown==true and API.windows.Shown(screen)==false then a.retired=true end
     if a.retired then R.TrackWindow(screen,false,instance) end
     return not a.retired
+  end
+  function a.close()
+    if not a.current() then return end
+    a.options.onClose()
+    a.current(true)
+  end
+  sourceCloses[a.close]=true
+  function a.toolBody(x,y,w,h,s)
+    local values=a.options.managedSettings(a.options.key or screen)
+    local colors=values and base.T.WindowColors and base.T.WindowColors(values.theme)
+    return a.body(x,y,w,h,s,values,colors)
   end
   function a.authored(x,y,w,h,s)
     if not a.current() then return end
@@ -224,12 +264,14 @@ local function newAdapter(screen)
     drawDepth=drawDepth-1
     ui.SetWindowFontScale(s/uiScale)
     if not ok then error(why,0) end
-    if a.current() then source.Tools(screen,a.title,a.body,a.originalSize,s) end
+    if a.current() then
+      source.Tools(screen,a.title,a.options.managedSettings and a.toolBody or a.body,a.originalSize,s)
+    end
   end
   return a
 end
 
-local function sourceWindow(screen,title,plan,presenter,hostShown,options,body)
+local function adapter(screen,options,key,modern)
   local a=adapters[screen]
   if not a or a.busy then
     a=newAdapter(screen)
@@ -240,9 +282,24 @@ local function sourceWindow(screen,title,plan,presenter,hostShown,options,body)
       adapterCount=adapterCount+1
     end
   end
+  a.options,a.key,a.modern,a.originalMenu=options,key,modern,options.menu
+  return a
+end
+
+-- The native HUD mutates its options (e.g. buff sizing in showOverride).
+-- Keep its table, body and arguments intact. Only the menu is scoped.
+local function finishModern(a,ok,...)
+  a.options.menu=a.originalMenu
+  a.busy=false
+  if not ok then error((...),0) end
+  return ...
+end
+
+local function sourceWindow(screen,title,plan,presenter,hostShown,options,body,key)
+  local a=adapter(screen,options,key,false)
   a.title,a.plan,a.presenter,a.hostShown=title,plan,presenter,hostShown
-  a.options,a.body,a.retired=options,body,false
-  a.hasBody=body~=nil
+  a.body,a.retired=body,false
+  a.hasBody=body~=nil and not options.sourceOnly
   a.designW,a.designH,a.sourceFit=plan.rect.w,plan.rect.h,1
   a.originalSize=options.size or a.defaultSize
   a.bodyOnlySize=options.bodyOnlySize==true or presenter.BodyOnlySize and presenter.BodyOnlySize(screen)
@@ -255,7 +312,8 @@ local function sourceWindow(screen,title,plan,presenter,hostShown,options,body)
   for k,v in pairs(options) do opts[k]=v end
   opts.size,opts.place,opts.menu=a.size,a.place,a.menu
   opts.fit,opts.grow,opts.panel=false,fit,false
-  opts.onClose=nil -- source chrome owns the close control
+  -- Tell tabs have an explicit close even though plain chat is not closable.
+  opts.onClose=options.onClose and a.close or nil
   opts.titleHeight=a.titleHeight
   opts.rollup=opts.rollup and a.titleHeight>0
   if presenter.Resize and opts.onResize then opts.onResize=a.resize end
@@ -275,7 +333,7 @@ end
 local adaptedScopes,adaptedDepth={},0
 local function newAdaptedScope()
   local a={rect={},outer={},frame={alpha=1,frameOnly=true},chrome={alpha=1}}
-  function a.draw(x,y,w,h,s)
+  function a.draw(x,y,w,h,s,...)
     local r=a.rect
     r.x,r.y,r.w,r.h,r.s=x,y,w,h,s
     if a.dialog then
@@ -290,7 +348,7 @@ local function newAdaptedScope()
     end
     R.Chrome(instance,r,a.chrome)
     if a.plan and R.Draw(a.screen,a.plan,instance,r) then return end
-    if a.body then return a.body(x,y,w,h,s) end
+    if a.body then return a.body(x,y,w,h,s,...) end
   end
   return a
 end
@@ -303,10 +361,20 @@ end
 local function bridge(original, kind)
   return function(screen, title, options, body)
     options = options or {}
+    -- Placement and binding previews own their hit boxes, including bars
+    -- which are hidden in play. Never turn an editor click into a live cast.
+    if options.editorHandle then return managed(original,screen,title,options,body) end
     local plan, appearance, why
     local hostShown=screen and API.windows.Shown(screen)
     local shown=screen and (options.shown==true or hostShown)
     if kind=="dialog" and options.shown~=nil then shown=options.shown end
+    local key=screen and shown and body and not options.sourceOnly and setting and modernKey(screen)
+    if key and setting(key)=="1" then
+      presentationPath(screen,"modern")
+      local a=adapter(screen,options,key,true)
+      options.menu,a.busy=a.menu,true
+      return finishModern(a,pcall(managed,original,screen,title,options,body))
+    end
     if screen then R.TrackWindow(screen,shown,instance) end
     -- The base still records the visibility transition. There is no draw
     -- callback to decorate for an explicitly closed native window.
@@ -319,7 +387,9 @@ local function bridge(original, kind)
       appearance = R.Resolve(screen, instance)
     end
     local presenter
-    if appearance then
+    -- A plugin's xtarget.window(row), aa.window(details) and other body
+    -- callbacks own their hit boxes even when they reuse a stock screen ID.
+    if appearance and ownsBodies then
       if status and status.Handles(screen) then presenter=status
       elseif source.Handles(screen) then presenter=source
       elseif models and models.Handles(screen) then presenter=models end
@@ -338,7 +408,7 @@ local function bridge(original, kind)
       end
     end
     if presenter and sourceChrome then
-      return sourceWindow(screen,title,appearance,presenter,hostShown,options,body)
+      return sourceWindow(screen,title,appearance,presenter,hostShown,options,body,key)
     end
     local opts = options
     if plan and plan.rect and plan.rect.w and plan.rect.h then

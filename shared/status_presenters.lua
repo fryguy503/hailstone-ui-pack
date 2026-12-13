@@ -6,6 +6,8 @@ if context and previous and previous.context==context then return previous end
 local API = hs.UI
 local hitRect=rawget(ui,"HitRect")
 local windowHovered=rawget(ui,"IsWindowHovered")
+local memoFrame=rawget(ui,"MemoFrame") or ui.GetFrameCount
+local appearing=rawget(ui,"IsWindowAppearing")
 local M = {context=context,BorrowsDrawRects=true}
 local families={TargetWindow=true,GroupWindow=true,BuffWindow=true,ShortDurationBuffWindow=true,
   CastSpellWnd=true,ExtendedTargetWnd=true}
@@ -1278,7 +1280,7 @@ end
 -- reuse the drawing graph when the actual synthesized placements still match.
 local function prepare(screen,plan,instance,R)
   if screen=="GroupWindow"then return M.GroupLayout(plan,instance,R)end
-  local s=state(instance,screen);local frame=ui.GetFrameCount()
+  local s=state(instance,screen);local frame=memoFrame()
   if s.prepared and s.frame==frame and s.original==plan then return s.prepared,s.width,s.height end
   s.original,s.frame=plan,frame
   local metadata=s.sourceMetadata
@@ -1760,7 +1762,7 @@ local function drawRow(screen,node,box,instance,R,row,canonical,hpLabel,extended
       -- A legacy row can be built from overlapping gauge slices. Each slice
       -- still paints and reports hover, but the context action belongs to the
       -- row and the one physical press that opened its menu.
-      local frame=ui.GetFrameCount()
+      local frame=memoFrame()
       if rec.rightFrame~=frame then
         rec.rightFrame=frame
         resetReads()
@@ -1836,7 +1838,7 @@ local function drawGem(screen,node,box,instance,R,index)
   else on=enabled(screen,child)end
   local click,hover,active=hit(screen,child,box,on,true,rec.hitId)
   if hover then R.Animation(instance,t.Highlight,box);if info.tooltip and info.tooltip~=""then ui.SetTooltip(info.tooltip)end end
-  local frame=reads and reads.castFrame or ui.GetFrameCount()
+  local frame=reads and reads.castFrame or memoFrame()
   if rec.frame and frame>rec.frame+1 then rec.right=nil;rec.dragged=false end
   rec.frame=frame
   if ui.IsItemClicked(ui.Mouse.Left)then rec.dragged=false end
@@ -2218,8 +2220,10 @@ local function drawPrepared(screen,plan,instance,client,R)
 end
 function M.Draw(screen,plan,instance,client,R)
   local ok,why=M.CanDraw(screen,plan,instance);if not ok then return false,why end
-  local s=state(instance,screen);local frame=ui.GetFrameCount()
-  if s.drawFrame and frame>s.drawFrame+1 then
+  local s=state(instance,screen);local frame=memoFrame()
+  -- ImGui keeps the window active across a replay. A gap in Lua calls alone
+  -- only indicates a hidden window on clients without the appearance query.
+  if s.drawFrame and (appearing and appearing() or not appearing and frame>s.drawFrame+1) then
     s.buffMenu=nil;s.controls={};s.extendedActive,s.buffHeld,s.castHeld,s.groupHeld=nil,nil,nil,nil
   end
   s.drawFrame=frame

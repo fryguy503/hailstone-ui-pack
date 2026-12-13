@@ -8,8 +8,11 @@ local P={context=context,BorrowsDrawRects=true}
 rawset(_G,"hailstone_skin_presenters",P)
 local chats,toolsOpen,hotbars={},{},{}
 local itemLayouts,itemLayoutScreens,itemSources={},{},setmetatable({},{__mode="k"})
-local listed,lastFrame,lastName,lastAtSelect={},-1,nil,false
+local listed,lastName,lastAtSelect={},nil,false
 local chatWindows={}
+local memoFrame=rawget(ui,"MemoFrame") or ui.GetFrameCount
+local frameShared=rawget(ui,"FrameShared")
+local stateRevision=rawget(ui,"StateRevision")
 local libraries={}
 local measured=setmetatable({},{__mode="k"})
 local repaired=setmetatable({},{__mode="k"})
@@ -42,23 +45,49 @@ end
 local optionalInventoryLists={Merc_Slot_List="Mercenary inventory is unavailable.",Merc_Stance_List="Mercenary stances are unavailable here.",Mounts_MountList="Mount collection is unavailable.",
   Mounts_KeyRingList="Mount collection is unavailable."}
 function P.Handles(screen) return type(screen)=="string" and family(screen)~=nil end
-function P.Frame()
-  local frame=ui.GetFrameCount()
-  if frame==lastFrame then return end
-  lastFrame=frame
+local function refreshSession()
   local state=call("session","GameState")
   local selecting=state==1 or state==2
   local name=call("character","Name");if name=="" then name=nil end
   if selecting and not lastAtSelect or name and lastName and name~=lastName then chats={};itemLayouts={};itemLayoutScreens={} end
   lastAtSelect=selecting
   if selecting then lastName=nil elseif name then lastName=name end
+end
+local function refreshChat()
   for screen in pairs(listed) do listed[screen]=nil end
   for _,window in ipairs(call("chat","Windows",chatWindows) or EMPTY) do listed["Chat"..window.slot]=window end
   for screen in pairs(chats) do if not listed[screen] then chats[screen]=nil end end
+  return listed
+end
+-- The status callback runs maintenance even with all chat windows closed.
+-- Carry the host reads into each chat window that uses the shared list,
+-- without making Player, inventory or hotbars depend on incoming chat.
+local sessionKey,chatKey={},{}
+local lastSession,lastChat
+function P.Frame(key)
+  if key and key~="ChatWindow" and key~="ItemDisplayWindow" then return end
+  if frameShared then
+    frameShared(sessionKey,refreshSession)
+    if key~="ItemDisplayWindow" then frameShared(chatKey,refreshChat) end
+  else
+    local frame=memoFrame()
+    if frame~=lastSession then refreshSession();lastSession=frame end
+    if key~="ItemDisplayWindow" and frame~=lastChat then refreshChat();lastChat=frame end
+  end
 end
 local inventoryActions={IW_Destroy=true,IW_Tinting=true,IW_FacePick=true,IW_AltAdvBtn=true,IW_Skills=true,
   DoneButton=true,IW_DoneButton=true,AltCurr_DisplayMissingButton=true,AltCurr_CreateItemButton=true,
-  AltCurr_ReclaimButton=true,IW_CharacterView=true,Hailstone_AutoInventory=true}
+  AltCurr_ReclaimButton=true,IW_CharacterView=true,Hailstone_AutoInventory=true,ShroudProgressButton=true}
+-- The source balance buttons own their captions. Modern uses separate child
+-- IDs for the create/reclaim actions and their live enabled state.
+local crystalActions={IW_GoodPoints="IW_CreateRadiant",IW_EvilPoints="IW_CreateEbon",
+  IW_ReclaimButton="IW_ReclaimCrystals"}
+local inventoryWindows={IW_Achievements="AchievementsWnd",IW_PlotItems="RealEstateItemsWnd",
+  Hailstone_AdvancedInventory="InventoryManagerWnd"}
+local function canUseCrystal(action)
+  local _,available=call("windows","ChildState","InventoryWindow","IW_CrystalBalances")
+  return available==true and call("windows","ChildState","InventoryWindow",action)==true
+end
 local playerActions={PlayerHP=true,PlayerMana=true,PlayerFatigue=true,PetHP=true,
   GroupRoleTank=true,GroupRoleAssist=true,GroupRolePuller=true}
 local hotActions={HB_PageUpButton=true,HB_PageDownButton=true,HB_PageLeftButton=true,HB_PageRightButton=true}
@@ -94,17 +123,35 @@ end
 function P.Enabled(screen,node)
   local key=type(screen)=="string" and family(screen)
   if key=="PlayerWindow" and id(node)=="PW_CombatStateAnim" then return true end
+  if key=="InventoryWindow" and node.type=="Button" then
+    local name=id(node)
+    local action=crystalActions[name]
+    if action then return canUseCrystal(action) end
+    local window=inventoryWindows[name]
+    if window then return type(API.windows.Show)=="function" and call("windows","ChildState",window,"")~=nil end
+  end
   if key and node.type=="Button" and not nativeAction(key,id(node)) then return false end
 end
 local function invalidateSlotVisibility()
   local slots=slotView
   while slots do
     slots.revision=slots.revision+1
+    slots.covered=nil
     slots=slots.parent
   end
 end
-function P.Click(screen,node)
+function P.Click(screen,node,phase,outside)
   if slotView then invalidateSlotVisibility() end
+  if screen=="InventoryWindow" and node.type=="Button" then
+    local name=id(node)
+    local action,window=crystalActions[name],inventoryWindows[name]
+    if action or window then
+      if outside or phase and phase~="left" or not P.Enabled(screen,node) then return false end
+      if action then return call("windows","ClickChild",screen,action,"left",false) end
+      API.windows.Show(window,true)
+      return true
+    end
+  end
   if screen=="PlayerWindow" then
     local view=activePlayer
     while view do
@@ -131,6 +178,7 @@ local mouseActions={left=true,right=true,phases=false}
 local mousePhases={left=true,right=true,phases=true}
 function P.Events(screen,node)
   local key,name=family(screen),id(node)
+  if key=="InventoryWindow" and (crystalActions[name] or inventoryWindows[name]) then return leftOnly end
   if nativeAction(key,name) then
     if key=="PlayerWindow" then return name=="PlayerHP" and leftRight or leftOnly end
     return key=="ItemDisplayWindow" and mousePhases or mouseActions
@@ -163,8 +211,21 @@ local function admissionGraph(node,depth)
   end
   if needed or children then return {node=node,children=children} end
 end
+-- Some older bars have numbered Button/InvSlot/SpellGem stacks instead of
+-- typed HotButton controls. Only normalize aliases on their own bar.
+local function hotName(screen,node)
+  local name=id(node)
+  local bar,part=name:match("^HB(%d+)_(.+)$")
+  if bar and tonumber(bar)==(tonumber(screen:match("(%d+)$")) or 1) and node.type~="HotButton" then
+    if node.type=="Button" and (part:match("^Button%d+$") or hotActions["HB_"..part])
+        or node.type=="InvSlot" and part:match("^InvSlot%d+$") and not slot(node)
+        or node.type=="SpellGem" and part:match("^SpellGem%d+$")
+        or node.type=="Label" and part=="CurrentPageLabel" then return "HB_"..part end
+  end
+  return name
+end
 local function checkSourceControl(screen,key,node,depth,branch)
-  if key=="HotButtonWnd" and node.type=="SpellGem" and id(node):match("^HB_SpellGem%d+$") and not tonumber(node.eqType) then return true end
+  if key=="HotButtonWnd" and node.type=="SpellGem" and hotName(screen,node):match("^HB_SpellGem%d+$") and not tonumber(node.eqType) then return true end
   if depth>64 or not supported[node.type] then return false,"Source control adapter unavailable: "..tostring(node.type) end
   local children=node.children
   if (not children or #children==0) and node.type~="Editbox" and node.type~="TabBox" and node.type~="Listbox" then return true end
@@ -235,7 +296,7 @@ local function referenceSize(plan,instance,R,inset)
   return math.max(1,(base.w or 320)-(inset and inset.left+inset.right or 0)),
     math.max(1,(base.h or 200)-(inset and inset.top+inset.bottom or 0))
 end
-local function indexInventorySlots(root)
+local function indexSlots(root,hotIds)
   local nodes,templates,first={},{}
   local projected,depends={},{}
   local dividers=false
@@ -246,7 +307,9 @@ local function indexInventorySlots(root)
     local fields=node.fields or EMPTY
     local linear=node.type=="HorizontalLayoutBox" or node.type=="VerticalLayoutBox"
     local flow=linear or node.type=="TileLayoutBox" or type(fields.Layout)=="string" and fields.Layout~=""
-    local n=node.type=="InvSlot" and slot(node) or nil
+    local n
+    if hotIds then n=hotIds[node] or nil
+    elseif node.type=="InvSlot" then n=slot(node) end
     local coversSlot=n~=nil
     if coversSlot then
       first=first or node
@@ -267,16 +330,16 @@ local function indexInventorySlots(root)
     return coversSlot
   end
   visit(root)
-  return {nodes=not dividers and nodes or nil,projected=projected,templates=templates,first=first}
+  return {nodes=not dividers and nodes or nil,projected=projected,templates=templates,first=first,shown={}}
 end
 
 -- Coverage only depends on these live visibility values and the client
 -- bounds. A changed input triggers the normal renderer reachability audit.
 local function checkVisibility(record,screen,bindings)
   local changed=false
-  for i,node in ipairs(record.nodes)do
+  for _,node in ipairs(record.nodes)do
     local visible=bindings.Shown(screen,node)
-    if record.shown[i]~=visible then changed=true;record.shown[i]=visible end
+    if record.shown[node]~=visible then changed=true;record.shown[node]=visible end
   end
   return changed
 end
@@ -300,21 +363,16 @@ local function missing(screen,plan,instance,R,inset)
   if key~="InventoryWindow" and key~="HotButtonWnd" and key~="ItemDisplayWindow" then return noExtras end
   local width,height=referenceSize(plan,instance,R,inset)
   local bar=key=="HotButtonWnd" and hotbars[screen]
-  local fixed=bar and bar.fixedCoverage and bar.plan==plan
-  if fixed and coverageMatches(bar,screen,instance,R,width,height) then
-    return bar.result.absent,bar.result.template,bar.result.templates,width
-  end
-  local inventory
+  local coverage=bar and bar.plan==plan and bar.coverage
   if key=="InventoryWindow" and plan._packColorsNormalized and R and R.VisitChildren then
-    inventory=inventoryCoverage[plan]
-    if not inventory then
-      inventory=indexInventorySlots(plan)
-      inventory.shown={}
-      inventoryCoverage[plan]=inventory
+    coverage=inventoryCoverage[plan]
+    if not coverage then
+      coverage=indexSlots(plan)
+      inventoryCoverage[plan]=coverage
     end
-    if inventory.nodes and coverageMatches(inventory,screen,instance,R,width,height) then
-      return inventory.result.absent,inventory.first,inventory.templates,width
-    end
+  end
+  if coverage and coverage.nodes and coverageMatches(coverage,screen,instance,R,width,height) then
+    return coverage.result.absent,coverage.first,coverage.templates,width,coverage
   end
   local base={x=0,y=0,w=width,h=height,s=1}
   local seen,template,templates,pageOf,placed,prototypes={},nil,{},{},{},{}
@@ -344,7 +402,7 @@ local function missing(screen,plan,instance,R,inset)
     for _,child in ipairs(node.children or{})do index(child,page,at,flow)end
   end
   if key=="ItemDisplayWindow"then index(plan,nil,base,false)
-  elseif inventory then template,templates=inventory.first,inventory.templates
+  elseif coverage then template,templates=coverage.first,coverage.templates
   else walk(plan,indexSlot)end
   if R and R.VisitChildren then
     R.VisitChildren(screen,plan,instance,base,function(node,at,visible)
@@ -353,7 +411,7 @@ local function missing(screen,plan,instance,R,inset)
         seen[n]=true
         if key=="ItemDisplayWindow"then placed[#placed+1]={key=n,box=visible or at,page=pageOf[node]}end
       end
-    end,{allPages=true,nodesOnly=key~="ItemDisplayWindow",nodes=inventory and inventory.projected})
+    end,{allPages=true,nodesOnly=key~="ItemDisplayWindow",nodes=coverage and coverage.projected})
   else walk(plan,function(node)local n=slotIdentity(key,node,screen);if n~=nil then seen[n]=true end end)end
   -- Some source files provide socket prototypes at one shared origin; native
   -- code originally positioned them. Separate live sockets must never share
@@ -382,16 +440,24 @@ local function missing(screen,plan,instance,R,inset)
       if call("windows","ChildShown",screen,name)==true and not seen[name]then out[#out+1]=name end
     end
   end
-  if fixed then
-    bar.result={instance=instance,renderer=R,visit=R and R.VisitChildren,w=width,h=height,absent=out,template=template,templates=templates}
-  elseif inventory and inventory.nodes then
-    inventory.result={instance=instance,renderer=R,visit=R.VisitChildren,w=base.w,h=base.h,absent=out}
+  if coverage and coverage.nodes then
+    coverage.result={instance=instance,renderer=R,visit=R and R.VisitChildren,w=base.w,h=base.h,absent=out}
   end
   return out,template,templates,base.w
 end
 local function slotsForDraw(screen,plan,instance,R,layout)
-  if layout and layout.plan==plan and layout.frame==ui.GetFrameCount() then
+  if layout and layout.plan==plan and layout.frame==memoFrame() then
     layout.plan=nil
+    -- Size and Draw belong to one HUD callback. Reuse the stable coverage
+    -- probes only within it, without input, an action, or a replaced reader.
+    -- A repaired plan has different nodes and must read its own visibility.
+    local coverage=layout.coverage
+    layout.coverage=nil
+    if coverage and slotView and slotView.cache and slotView.screen==screen
+        and coverage.result==layout.result and API.windows and layout.reader==API.windows.ChildShown
+        and type(layout.revision)=="number" and layout.revision==stateRevision() then
+      slotView.covered=coverage.shown
+    end
     return layout.absent,layout.template,layout.templates,layout.width
   end
   return missing(screen,plan,instance,R)
@@ -414,6 +480,58 @@ local function copy(value)
   local out={};for k,v in pairs(value) do out[k]=copy(v) end
   local meta=getmetatable(value);if type(meta)=="table"then setmetatable(out,meta)end
   return out
+end
+-- The supplied Default, Vert and WoW captures share a runtime extension
+-- absent from their 428 x 500 XML. Only the two bottom rows move down 25
+-- design pixels. Use Modern's searchable inventory for the extra button.
+-- Leave the loaded plan intact for older hosts and other inventory layouts.
+local inventoryFooter=setmetatable({},{__mode="k"})
+local footerSkins={default=true,["vert-stock"]=true,["wow-stock"]=true}
+local footerActions={IW_Skills=true,IW_AltAdvBtn=true,IW_DoneButton=true,IW_Destroy=true,
+  IW_FacePick=true,IW_Tinting=true,IW_PlotItems=true}
+local function inventoryPlan(plan,instance,R)
+  if not plan._packColorsNormalized or not footerSkins[(instance.profile or EMPTY).id]
+      or not plan.rect or plan.rect.w~=428 or plan.rect.h~=500 then return plan end
+  local cached=inventoryFooter[plan]
+  if cached~=nil then return cached or plan end
+  inventoryFooter[plan]=false
+  if type(API.windows.Show)~="function" or call("windows","ChildState","InventoryManagerWnd","")==nil then return plan end
+  local tabs=(plan.children or EMPTY)[1]
+  local page=tabs and (tabs.children or EMPTY)[1]
+  if not page or id(tabs)~="IW_Subwindows" then return plan end
+  local function branch(n)
+    local result={}
+    for k,v in pairs(n)do result[k]=v end
+    result.children={table.unpack(n.children)}
+    return result
+  end
+  local body=branch(page)
+  local done
+  for i,node in ipairs(body.children)do
+    local name=node.item or id(node) -- the screen ID of IW_DoneButton is DoneButton
+    if name=="IW_FindItem" or name=="Hailstone_AdvancedInventory" then return plan end
+    if footerActions[name] and node.type=="Button" then
+      local moved=copy(node)
+      moved.rect.y=moved.rect.y+25
+      body.children[i]=moved
+      if name=="IW_DoneButton" then done=moved end
+    end
+  end
+  if not done then return plan end
+  local search=copy(done)
+  search.name,search.item,search.text="Hailstone_AdvancedInventory","Hailstone_AdvancedInventory","Find Item"
+  search.rect.x,search.rect.w=done.rect.x+done.rect.w+1,84
+  search.fields.TooltipReference="Search carried, equipped and banked items in Advanced Inventory"
+  body.children[#body.children+1]=search
+  local result=branch(plan)
+  result.children[1]=branch(tabs)
+  result.children[1].children[1]=body
+  result.rect=copy(plan.rect)
+  result.rect.h=result.rect.h+25
+  if R and R.RetainLayout then R.RetainLayout(result) end
+  if instance.chromeMetrics then instance.chromeMetrics[result]={} end
+  inventoryFooter[plan]=result
+  return result
 end
 local function itemSource(plan)
   if type(plan)~="table"then return end
@@ -894,39 +1012,49 @@ end
 local noHotOverride={}
 local function hotShown(name,record)
   if name=="HB_InvSlot" or name:match("^HB_InvSlot%d+$") or name:match("^HB_SpellGem%d+$") then return false end
+  -- Fixed-layout bars can place the arrows and label directly in the root.
+  if not record.spinner and (hotActions[name] or name=="HB_VerticalCurrentPageLabel"
+      or name=="HB_HorizontalCurrentPageLabel") then return false end
   if name=="HB_VerticalBarPageButtons" then return record.spinner and record.vertical end
   if name=="HB_HorizontalBarPageButtons" then return record.spinner and not record.vertical end
   if name:match("^HB_.*BarTemplate$") then return false end
 end
 local function hotPlan(screen,plan,instance,R)
-  if family(screen)~="HotButtonWnd" then return plan end
+  local record=hotbars[screen]
+  local same=record and record.source==plan and record.instance==instance and record.renderer==R
+    and record.chrome==(R and R.ChromeInsets) and record.geometry==(R and R.Geometry)
+  -- This host revision covers both the bar's native settings and the
+  -- per-row pack setting. Older hosts still read all three on every call.
+  local bars=API.hotbars
+  local revisionFn=bars and rawget(bars,"SettingsRevision")
+  local revision=type(revisionFn)=="function" and revisionFn()
+  local setting=bars and bars.Setting
+  if same and type(revision)=="number" and record.revision==revision and record.revisionFn==revisionFn
+      and record.setting==setting and record.getSetting==ui.GetSetting then return record.plan end
   local bar=tonumber(screen:match("(%d+)$")) or 1
   local percent=math.max(40,math.min(175,tonumber(call("hotbars","Setting",bar,"PercentSize")) or 100))/100
   local spinner=call("hotbars","Setting",bar,"ShowSpinner")~=false
   local columns=tonumber(ui.GetSetting("hud.perRow."..screen))
   if columns then columns=math.max(1,math.min(12,math.floor(columns))) end
-  local record=hotbars[screen]
-  if record and record.source==plan and record.percent==percent and record.spinner==spinner and record.configuredColumns==columns
-      and record.instance==instance and record.renderer==R and record.chrome==(R and R.ChromeInsets)
-      and record.geometry==(R and R.Geometry)then
+  if same and record.percent==percent and record.spinner==spinner and record.configuredColumns==columns then
+    record.revision,record.revisionFn,record.setting,record.getSetting=revision,revisionFn,setting,ui.GetSetting
     return record.plan
   end
-  record={source=plan,percent=percent,spinner=spinner,configuredColumns=columns,plan=copy(plan),fixedCoverage=plan._packColorsNormalized==true,
-    instance=instance,renderer=R,chrome=R and R.ChromeInsets,geometry=R and R.Geometry,slotIds={},visibility={},nodes={},shown={}}
+  record={source=plan,percent=percent,spinner=spinner,configuredColumns=columns,plan=copy(plan),
+    revision=revision,revisionFn=revisionFn,setting=setting,getSetting=ui.GetSetting,
+    instance=instance,renderer=R,chrome=R and R.ChromeInsets,geometry=R and R.Geometry,slotIds={},visibility={}}
   hotbars[screen]=record
   local tile,first,templates={},nil,{}
   walk(record.plan,function(node)
-    local name=id(node)
-    record.visibility[node]=name
-    -- Native hotbars expose the same slots on every page. Spinner, size and
-    -- column changes create a fresh graph. User-adjustable flow stays live.
-    local fields=node.fields or{}
-    -- Only concrete linear boxes with interactive dividers can move slots
-    -- without a visibility, size, spinner, or columns change.
-    if (node.type=="HorizontalLayoutBox" or node.type=="VerticalLayoutBox") and fields.Style_Dividers~=false then
-      record.fixedCoverage=false
+    local name=hotName(screen,node)
+    if name~=id(node) then node.name=name end
+    -- Legacy bars predate the two orientation-specific page labels. Both
+    -- native labels follow the same bar's live page, including key presses.
+    if node.type=="Label" and name=="HB_CurrentPageLabel" then
+      name="HB_HorizontalCurrentPageLabel"
+      node.name=name
     end
-    if node~=record.plan then record.nodes[#record.nodes+1]=node end
+    record.visibility[node]=name
     if node.type=="Button" then
       local n=tonumber(name:match("^HB_Button(%d+)$"))
       if n and n>=1 and n<=12 then node.type="HotButton" end
@@ -940,13 +1068,31 @@ local function hotPlan(screen,plan,instance,R)
   end)
   if not tile.type then tile=nil end
   local insets=R and R.ChromeInsets and R.ChromeInsets(plan,instance,1) or {left=0,right=0,top=0,bottom=0}
+  -- SnapToChildren applies before the first resize too. Use the authored
+  -- aspect and spinner template to find a whole number of columns. The
+  -- resulting frame must contain the entire last row, even when only its
+  -- top few pixels intersect the starting XML rectangle.
+  if not columns and tile and first and tile.fields and tile.fields.SnapToChildren
+      and tile.fields.HorizontalFirst~=false and #(tile.children or EMPTY)==12 then
+    local template=templates[not spinner and "HB_NoSpinnerBarTemplate"
+      or plan.rect.h>plan.rect.w and "HB_VerticalBarTemplate" or "HB_HorizontalBarTemplate"]
+    local a=template and template.anchors
+    if a and a.rightToLeft==false and a.bottomToTop==false then
+      local gap=tonumber(tile.fields.Spacing) or 5
+      local room=plan.rect.w-insets.left-insets.right-(a.left or 0)-(a.right or 0)
+      columns=math.max(1,math.min(12,math.floor((room+gap)/(first.rect.w+gap))))
+    end
+  end
   if columns and tile and first then
     local rows=math.ceil(12/columns)
     record.vertical=rows>columns
     local template=templates[not spinner and "HB_NoSpinnerBarTemplate"
       or record.vertical and "HB_VerticalBarTemplate" or "HB_HorizontalBarTemplate"]
     if template then tile.anchors=copy(template.anchors);tile.fields=copy(tile.fields)
-      for _,name in ipairs({"TopAnchorOffset","BottomAnchorOffset","LeftAnchorOffset","RightAnchorOffset"}) do
+      -- The template reserves the spinner gutter. Letting the parent layout
+      -- stretch the tile again discards its offsets and shifts every hit box.
+      for _,name in ipairs({"TopAnchorOffset","BottomAnchorOffset","LeftAnchorOffset","RightAnchorOffset",
+          "UseInLayoutHorizontal","UseInLayoutVertical"}) do
         tile.fields[name]=(template.fields or {})[name]
       end
     end
@@ -992,7 +1138,12 @@ local function hotPlan(screen,plan,instance,R)
     record.plan.rect.w=insets.left+insets.right+math.max(1,record.plan.rect.w-insets.left-insets.right)*percent
     record.plan.rect.h=insets.top+insets.bottom+math.max(1,record.plan.rect.h-insets.top-insets.bottom)*percent
   end
-  if plan._packColorsNormalized and R and R.RetainLayout then R.RetainLayout(record.plan) end
+  if plan._packColorsNormalized then
+    -- Embedded bags, decorations and spinner controls need no extra model
+    -- queries for coverage unless their visibility can move a hotbutton.
+    record.coverage=indexSlots(record.plan,record.slotIds)
+    if R and R.RetainLayout then R.RetainLayout(record.plan) end
+  end
   return record.plan
 end
 local function readShown(view,screen,node)
@@ -1021,7 +1172,11 @@ function P.Shown(screen,node)
     if shown==nil then shown=hotShown(id(node),record) end
     if shown~=nil and shown~=noHotOverride then return shown end
   end
-  if slotView and slotView.cache and slotView.screen==screen then return readShown(slotView,screen,node) end
+  if slotView and slotView.cache and slotView.screen==screen then
+    local covered=slotView.covered
+    if covered and covered[node]~=nil then return covered[node] end
+    return readShown(slotView,screen,node)
+  end
 end
 function P.Resize(screen,plan,instance,R,w,h)
   if family(screen)~="HotButtonWnd" then return end
@@ -1044,11 +1199,13 @@ function P.Resize(screen,plan,instance,R,w,h)
   ui.SetSetting("hud.perRow."..screen,math.max(1,math.min(12,columns)))
 end
 function P.Size(screen,plan,instance,R,layout)
-  P.Frame()
+  local key=family(screen)
+  P.Frame(key)
   local authored=plan
-  plan=hotPlan(screen,plan,instance,R)
+  if key=="InventoryWindow" then plan=inventoryPlan(plan,instance,R) end
+  if key=="HotButtonWnd" then plan=hotPlan(screen,plan,instance,R) end
   local w,h=(plan.rect or {}).w or 320,(plan.rect or {}).h or 200
-  if family(screen)=="ItemDisplayWindow"and itemSource(plan)and API.windows and API.windows.Text then
+  if key=="ItemDisplayWindow"and itemSource(plan)and API.windows and API.windows.Text then
     if w<=0 then
       w=320
       for col=1,3 do local node=itemSource(plan).nodes["IDW_Row1Col"..col.."Stat"]
@@ -1066,7 +1223,10 @@ function P.Size(screen,plan,instance,R,layout)
     end
   end
   local inset
-  if R and R.MeasureChildren and R.ChromeInsets then
+  -- Inventory's XML size is the outer rectangle. Its anchored tab box can
+  -- span that full width, so adding frame insets to it widens the window
+  -- twice. Missing equipment or bag slots still get their own rows below.
+  if key~="InventoryWindow" and R and R.MeasureChildren and R.ChromeInsets then
     -- Hotbar settings reshape the grid. Border, title and font still belong
     -- to the original, whose chrome metrics the HUD already resolved.
     inset=R.ChromeInsets(authored,instance,1)
@@ -1084,12 +1244,17 @@ function P.Size(screen,plan,instance,R,layout)
     w,h=saved.w,saved.h
   end
   local panel = playerPanel(screen, instance)
-  local absent,template,templates,clientWidth=missing(screen,plan,instance,R,inset)
+  local absent,template,templates,clientWidth,coverage=missing(screen,plan,instance,R,inset)
   -- The inherited window sizes and paints together. Keep static slot
   -- coverage for that draw only; slot content is still read by each control.
   if layout and absent~=noExtras then
-    layout.plan,layout.frame=plan,ui.GetFrameCount()
+    layout.plan,layout.frame=plan,memoFrame()
     layout.absent,layout.template,layout.templates,layout.width=absent,template,templates,clientWidth
+    layout.coverage=nil
+    if coverage and #absent==0 and stateRevision and API.windows and not slotView then
+      layout.coverage,layout.result=coverage,coverage.result
+      layout.reader,layout.revision=API.windows.ChildShown,stateRevision()
+    end
   end
   return w,h+extrasHeight(absent,template,clientWidth)+tabsHeight(screen)+transferHeight(screen)+(panel and panel.height or 0)
 end
@@ -1224,7 +1389,49 @@ local function drawChatTabs(window, box, instance, R,buttons)
   end
 end
 
+local bagAddresses=setmetatable({},{__mode="k"})
+local disabledSlot={enabled=false,checked=false}
+local function drawInventorySlot(screen,node,box,instance,R)
+  local n,bag=slot(node)
+  if not n and type(node.slot)=="string" then
+    -- An embedded backpack cell (Delta) addresses a place inside a bag.
+    -- It never counts as coverage for the bag's own inventory slot.
+    local address=bagAddresses[node]
+    if not address or address.path~=node.slot then
+      local parent,index=node.slot:match("^inventory/Equip (%d+)/(%d+)$")
+      parent,index=tonumber(parent),tonumber(index)
+      if not parent or parent<23 or parent>32 or not index or index>254 then return false end
+      address={path=node.slot,parent=parent,index=index}
+      bagAddresses[node]=address
+    end
+    n,bag=address.parent,address.index
+    -- An absent, replaced or smaller bag leaves the authored well in
+    -- place but must not offer a drop or send a click for a missing slot.
+    if call("inventory","HasSlot",n,bag)~=true then
+      if not R.Animation or not R.Animation(instance,(node.art or EMPTY).background,box) then
+        R.PaintControl(screen,node,box,instance,disabledSlot)
+      end
+      return true
+    end
+  end
+  if not n then return false end
+  -- Several skins embed equipment and pack slots in the hotbar itself.
+  -- They have the same gestures and recast data as InventoryWindow.
+  local items=lib("items")
+  local draw=items and (items.DrawInvSlot or items.InvSlot)
+  if not draw then return false end
+  local previous=instance.sourceSlotNode
+  instance.sourceSlotNode=node
+  local ok,why=pcall(draw,n,bag,box.x,box.y,math.min(box.w,box.h),box.s or 1,nil)
+  instance.sourceSlotNode=previous
+  if not ok then error(why,0) end
+  return true
+end
+
 function P.DrawControl(screen,node,box,instance,R)
+  if node.type=="InvSlot" and (screen=="InventoryWindow" or hotbars[screen]) then
+    return drawInventorySlot(screen,node,box,instance,R)
+  end
   if screen=="PlayerWindow" or hotbars[screen] then return false end
   local key,name=family(screen),id(node)
   if key=="ItemDisplayWindow"and node.sourceItemCaption~=nil and R.DrawButton then
@@ -1240,16 +1447,6 @@ function P.DrawControl(screen,node,box,instance,R)
       ui.TextDisabled(name=="EI_ItemList" and "Equipment sets are unavailable." or "Progression information is unavailable.")
       return true
     end
-    local n=node.type=="InvSlot" and slot(node)
-    if n then
-      local items=lib("items")
-      local previous=instance.sourceSlotNode
-      instance.sourceSlotNode=node
-      local ok,why=pcall(items.DrawInvSlot or items.InvSlot,n,nil,box.x,box.y,math.min(box.w,box.h),box.s or 1,nil)
-      instance.sourceSlotNode=previous
-      if not ok then error(why,0) end
-      return true
-    end
     if name=="IW_CharacterView" then
       R.PaintControl(screen,node,box,instance)
       -- The current host has no inventory actor texture. Keep the real doll-drop
@@ -1262,7 +1459,7 @@ function P.DrawControl(screen,node,box,instance,R)
   end
   return false
 end
-local function extraSlots(screen,plan,instance,box,R,absent,template,templates)
+local function extraSlots(screen,plan,instance,box,R,absent,template,templates,offset)
   if #absent==0 then return end
   local s=box.s or 1
   local size=math.max(24,math.min(48,tonumber((template and template.rect or {}).h) or 40))
@@ -1272,6 +1469,13 @@ local function extraSlots(screen,plan,instance,box,R,absent,template,templates)
   if plan._packColorsNormalized then
     cache=supplementalSlots[plan]
     if not cache or cache.screen~=screen then cache={screen=screen};supplementalSlots[plan]=cache end
+  end
+  -- Scratch space belongs to this synchronous draw, so an input handler
+  -- opening a nested window cannot move the outer slot's hit rectangle.
+  local rect
+  if cache and slotView and slotView.screen==screen then
+    rect=slotView.extra or {}
+    slotView.extra=rect
   end
   for index,n in ipairs(absent) do
     local source=templates[n]or template
@@ -1283,16 +1487,21 @@ local function extraSlots(screen,plan,instance,box,R,absent,template,templates)
       if key=="HotButtonWnd"then node.eqType=nil end -- the new slot uses its own canonical name
       node.slot=key=="InventoryWindow"and n or nil;node.children={};node.rect={x=0,y=0,w=size,h=size};node.anchors={};node.fields={}
       root={children={node},source=source,size=size}
-      if cache then cache[n]=root end
+      if cache then
+        cache[n]=root
+        if R.RetainLayout then R.RetainLayout(root) end
+      end
     end
     local node=root.children[1]
-    local at={x=box.x+((index-1)%per)*(size+4)*s,y=box.y+((index-1)//per)*(size+4)*s,w=size*s,h=size*s,s=s}
+    local at=rect or {}
+    at.x,at.y=box.x+((index-1)%per)*(size+4)*s,box.y+offset+((index-1)//per)*(size+4)*s
+    at.w,at.h,at.s=size*s,size*s,s
     if not P.DrawControl(screen,node,at,instance,R) then
-      R.DrawChildren(screen,root,instance,at)
+      R.DrawChildren(screen,root,instance,at,cache and P or nil)
     end
   end
 end
-local function replaceUnreachable(screen,plan,absent)
+local function replaceUnreachable(screen,plan,absent,R)
   if #absent==0 then return plan end
   local key=table.concat(absent,",")
   local cached=repaired[plan]
@@ -1304,7 +1513,9 @@ local function replaceUnreachable(screen,plan,absent)
     if identities[slotIdentity(family(screen),node,screen)]then out.sourceReplaced=true end
     return out
   end
-  local result=clone(plan);repaired[plan]={key=key,screen=screen,plan=result}
+  local result=clone(plan)
+  if plan._packColorsNormalized and R.RetainLayout then R.RetainLayout(result) end
+  repaired[plan]={key=key,screen=screen,plan=result}
   return result
 end
 local contentRects={}
@@ -1382,9 +1593,9 @@ local function drawBody(screen,plan,instance,box,R,layout)
   local transfer=transferHeight(screen)*(box.s or 1)
   if tabs>0 then drawChatTabs(listed[screen],box,instance,R,chat(screen).tabButtons) end
   local height=math.max(1,box.h-extra-tabs-transfer)
-  local drawn,why=drawArea(screen,replaceUnreachable(screen,plan,absent),instance,box,R,tabs,height)
+  local drawn,why=drawArea(screen,replaceUnreachable(screen,plan,absent,R),instance,box,R,tabs,height)
   if not drawn then return false,why end
-  if extra>0 then extraSlots(screen,plan,instance,{x=box.x,y=box.y+tabs+height,w=box.w,h=extra,s=box.s},R,absent,template,templates) end
+  if extra>0 then extraSlots(screen,plan,instance,box,R,absent,template,templates,tabs+height) end
   if transfer>0 then
     ui.SetCursorScreenPos(box.x,box.y+box.h-transfer)
     if ui.Button("Transfer evolving experience##source-transfer",box.w,math.max(1,transfer-4*(box.s or 1))) then
@@ -1401,8 +1612,10 @@ local function drawBody(screen,plan,instance,box,R,layout)
   return true
 end
 function P.Draw(screen,plan,instance,box,R,layout)
-  P.Frame()
-  plan=hotPlan(screen,plan,instance,R)
+  local key=family(screen)
+  P.Frame(key)
+  if key=="InventoryWindow" then plan=inventoryPlan(plan,instance,R) end
+  if key=="HotButtonWnd" then plan=hotPlan(screen,plan,instance,R) end
   if screen=="PlayerWindow" then return drawPlayerScope(screen,plan,instance,box,R) end
   -- The original item helper can mutate game state at any point during a
   -- press, drag, or release. Use its live visibility path for those repaints.
@@ -1419,7 +1632,7 @@ function P.Draw(screen,plan,instance,box,R,layout)
   local ok,drawn,why=pcall(drawBody,screen,plan,instance,box,R,layout)
   slotView=view.parent
   if slotView and not cache then invalidateSlotVisibility() end
-  view.parent=nil
+  view.parent,view.covered=nil,nil
   if #slotViews<4 then slotViews[#slotViews+1]=view end
   if not ok then error(drawn,0) end
   return drawn,why
