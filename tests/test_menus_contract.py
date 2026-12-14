@@ -12,6 +12,16 @@ LUA = os.environ.get("HAILSTONE_LUA") or shutil.which("lua5.4") or shutil.which(
 
 @unittest.skipUnless(LUA, "Lua interpreter unavailable; set HAILSTONE_LUA")
 class MenusContractTest(unittest.TestCase):
+    def test_character_layouts_and_classic_import(self):
+        args = [LUA, str(ROOT / "tests/lua_layout_manager_test.lua")]
+        modern = CLIENT / "ui/modern"
+        if (modern / "lib/layout_preview.lua").is_file():
+            args.append(str(modern))
+        result = subprocess.run(args, cwd=ROOT, capture_output=True, text=True,
+                                encoding="utf-8", timeout=30)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertRegex(result.stdout, r"Skin layouts: \d+ assertions passed")
+
     def test_scoped_adapter_lifetime_and_input_contract(self):
         args = [LUA, str(ROOT / "tests/lua_menus_test.lua")]
         modern = CLIENT / "ui/modern"

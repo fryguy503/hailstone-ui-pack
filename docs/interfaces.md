@@ -108,10 +108,27 @@ the least-overlapping candidate rather than promising an overlap-free layout.
 Moving or resizing windows keeps per-character UI state, so fresh-install captures
 must be distinguished from an existing player's saved layout.
 
-The current host has no inventory character-render texture. The source character
-area keeps its real equipment-drop action without substituting an item-preview
-actor or an invented portrait. An available compiled graph is not proof of pixel
-parity or of every live interaction.
+## Optional host APIs
+
+Each integration is detected at runtime. Installing the pack alone cannot
+upgrade an older host.
+
+- `hs.UI.character.Portrait` supplies the equipped player's current texture.
+  The source equipment-drop target remains active when the texture is
+  unavailable. A source illustration such as AYA's is preserved.
+- `hs.UI.windows.ClassicPlacement` asks the client to read positions for
+  this character. The editor previews returned positions before applying
+  them. Cancel, resize or a change to the underlying layout invalidates
+  the proposal. The pack has no access to arbitrary files.
+- `hs.UI.buffs.Occupied` and `hs.UI.character.GroupGauges` reduce individual
+  model lookups. Older hosts use individual reads. Timers, targeting,
+  effects and interaction stay with the host.
+- `ui.CompileImageLayout` and `ui.DrawImageLayout` reuse relative image
+  rectangles with the current draw's textures, clip and opacity. The Lua
+  draw path remains available. Size and crop changes invalidate geometry.
+
+See [Skin layouts](features.md) for profile scope and available client tools.
+The built-in client retains control of restricted editors and plugin actions.
 
 Maintainers add skins through the catalogue, generated profiles, portable Lua
 layouts and visual resources, then verify clean addon startup, model bindings,

@@ -117,6 +117,35 @@ run("source inventory title and backdrop use the inner frame and crop partial ti
  bounds("tiles",10,42,630,550)
  equal(draws[1].uv[3],630/1024);equal(draws[1].uv[4],550/1024)
 end)
+run("Inventory caption accounts for close, help and a balancing minimize control",function()
+ local I,index,_,art=fixture()
+ local f=index.templates.Window.fields
+ f.QMarkBox={Normal=art("help",12,12),Flyby=art("helpH",12,12)}
+ f.MinimizeBox={Normal=art("min",12,12),Pressed=art("minP",12,12)}
+ local p={item="InventoryWindow",text="Inventory",fields={Style_Titlebar=true,Style_Closebox=true,
+   Style_Qmarkbox=true},colors={TextColor={.7,.8,.9,.75}}}
+ local m=R.WindowChrome(p,"Inventory",box,I,{help=true,helpHovered=true,alpha=.5})
+ equal(m.help.right,24);equal(m.help.top,4);equal(m.minimize,nil)
+ bounds("helpH",264,204,12,12);noDraw("min")
+ equal(texts[1][1],160);equal(texts[1][2],204);equal(texts[1][3],.7);equal(texts[1][6],.375)
+ equal(clipHistory[#clipHistory][3],264,"do not draw the caption through the help button")
+ p.fields.Style_Minimizebox=true
+ p.colors=nil
+ local balanced=R.WindowChrome(p,"Inventory",box,I,{minimize=true,minimizePressed=true})
+ equal(balanced.minimize.left,13);equal(balanced.minimize.top,5)
+ bounds("minP",113,205,12,12);noDraw("help")
+ equal(texts[2][1],168.5);equal(texts[2][3],192/255);equal(texts[2][4],192/255);equal(texts[2][5],192/255)
+ local large=R.ChromeInsets(p,I,2)
+ equal(large.help.right,48);equal(large.minimize.left,26)
+ p.fields.Style_Qmarkbox=false
+ equal(R.ChromeInsets(p,I,1).help,nil)
+ p.item="ChatWindow";p.fields.Style_Qmarkbox=true
+ local chat=R.ChromeInsets(p,I,1)
+ equal(chat.help,nil);equal(chat.minimize.left,13)
+ p.item="ContainerWindow";p.text="Backpack"
+ R.WindowChrome(p,"Backpack",{x=0,y=0,w=92,h=188,s=1},I)
+ equal(texts[3][1],9.5,"compact bag title has room up to its own close control")
+end)
 run("NoTitle source never receives synthetic caption close or title pixels",function()
  local I=fixture();local p={art={drawTemplate="Window"},fields={Style_Titlebar=false,Style_Closebox=true}}
  R.WindowChrome(p,"Do not draw this caption",box,I)

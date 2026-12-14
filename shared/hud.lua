@@ -120,6 +120,22 @@ local function fit(w,h,s)
   return math.max(1/s,w*ratio),math.max(1/s,h*ratio),ratio
 end
 
+local inventoryHelpOpen=false
+local function inventoryHelp(clicked)
+  local id="##source-inventory-help"
+  if clicked then ui.OpenPopup(id);inventoryHelpOpen=true end
+  if not inventoryHelpOpen then return end
+  if not ui.BeginPopup(id) then inventoryHelpOpen=false;return end
+  ui.Text("Inventory help")
+  ui.Separator()
+  ui.Text("Right-click the frame for layout and window options.")
+  ui.Text("Use Advanced Inventory to find items in bags or the bank.")
+  if API.windows.ChildState("InventoryManagerWnd","")~=nil and ui.MenuItem("Open Advanced Inventory") then
+    API.windows.Show("InventoryManagerWnd",true)
+  end
+  ui.EndPopup()
+end
+
 local function drawSource(scratch,screen,title,appearance,presenter,options,opts,layout,current,fields,
     designW,designH,x,y,w,h,sourceScale)
   local outer=scratch.outer
@@ -136,6 +152,25 @@ local function drawSource(scratch,screen,title,appearance,presenter,options,opts
   local chrome=scratch.chrome
   chrome.close=closable
   chrome.closeHovered,chrome.closePressed=hovered,pressed
+  chrome.help,chrome.minimize=false,false
+  if screen=="InventoryWindow" then
+    local help=close and insets.help
+    if help and w>=help.right+help.width+insets.left then
+      local hx,hy=x+w-help.right-help.width,y+help.top
+      local show=base.T.Hit("##source-help",hx,hy,hx+help.width,hy+help.height)
+      chrome.help,chrome.helpHovered,chrome.helpPressed=true,ui.IsItemHovered(),ui.IsItemActive()
+      if chrome.helpHovered and not show then ui.SetTooltip("Inventory help") end
+      inventoryHelp(show)
+    end
+  end
+  local minimize=opts.rollup and insets.minimize
+  if minimize and base.SetRolled then
+    local mx,my=x+minimize.left,y+minimize.top
+    local toggle=base.T.Hit("##source-minimize",mx,my,mx+minimize.width,my+minimize.height)
+    chrome.minimize,chrome.minimizeHovered,chrome.minimizePressed=true,ui.IsItemHovered(),ui.IsItemActive()
+    if chrome.minimizeHovered then ui.SetTooltip(opts.rolled and "Expand" or "Roll up") end
+    if toggle then base.SetRolled(screen,not opts.rolled) end
+  end
   ui.PushClipRect(x,y,x+w,y+h,false)
   local chromeOk,chromeError=pcall(R.WindowChrome,appearance,title,outer,instance,chrome)
   ui.PopClipRect()
@@ -158,7 +193,7 @@ local function drawSource(scratch,screen,title,appearance,presenter,options,opts
     local virtualW=math.max(client.w,designW*sourceScale-insets.left-insets.right)
     local virtualH=math.max(client.h,designH*sourceScale-insets.top-insets.bottom)
     if presenter.ContentSize then
-      local cw,ch=presenter.ContentSize(screen,appearance,instance,R)
+      local cw,ch=presenter.ContentSize(screen,appearance,instance,R,layout)
       virtualW=math.max(virtualW,(cw or 0)*sourceScale)
       virtualH=math.max(virtualH,(ch or 0)*sourceScale)
     end
@@ -203,11 +238,27 @@ local function newAdapter(screen)
   local a={opts={},minimum={},layout={}}
   local opts=a.opts
   function a.defaultSize() return a.plan.rect.w,a.plan.rect.h end
+  if screen=="ExtendedTargetWnd" then
+    -- The source rows have their own heights. Modern calls grow after
+    -- restoring the player's size, so fit the expanded result only once.
+    function a.grow(w,h,s)
+      w,h=a.presenter.Grow(screen,a.plan,instance,R,w,h,s,a.drawLayout)
+      w,h,a.sourceFit=fit(w,h,s)
+      opts.titleHeight=a.titleHeight*a.sourceFit
+      return w,h
+    end
+  end
   function a.size(s)
     if not a.bodyOnlySize then a.originalSize(s) end
     if a.presenter.Size then
-      a.designW,a.designH=a.presenter.Size(screen,a.plan,instance,R,a.drawLayout)
+      local minW,minH
+      a.designW,a.designH,minW,minH=a.presenter.Size(screen,a.plan,instance,R,a.drawLayout)
+      if opts.resizable and minW and minH then
+        a.minimum[1]=math.min(a.minimum[1],minW)
+        a.minimum[2]=math.min(a.minimum[2],minH)
+      end
     end
+    if a.grow and opts.grow==a.grow then return a.designW,a.designH end
     local w,h
     w,h,a.sourceFit=fit(math.max(1,a.designW),math.max(1,a.designH),s)
     opts.titleHeight=a.titleHeight*a.sourceFit
@@ -229,6 +280,7 @@ local function newAdapter(screen)
     if a.modern then
       if context.hotbarMenu then context.hotbarMenu(screen) end
     elseif a.hasBody and ui.MenuItem("Client tools...") then source.OpenTools(screen) end
+    if context.layoutMenu then context.layoutMenu(screen) end
   end
   function a.current(closed)
     if closed or a.hostShown==true and API.windows.Shown(screen)==false then a.retired=true end
@@ -304,9 +356,10 @@ local function sourceWindow(screen,title,plan,presenter,hostShown,options,body,k
   a.originalSize=options.size or a.defaultSize
   a.bodyOnlySize=options.bodyOnlySize==true or presenter.BodyOnlySize and presenter.BodyOnlySize(screen)
   a.fields=plan.fields or EMPTY
-  a.drawLayout=presenter==source and a.layout or nil
+  a.drawLayout=(presenter==source or presenter==status) and a.layout or nil
   a.layout.plan=nil
-  a.titleHeight=R.ChromeInsets(plan,instance,1).titleHeight
+  local metrics=R.ChromeInsets(plan,instance,1)
+  a.titleHeight=metrics.titleHeight
   local opts=a.opts
   for k in pairs(opts) do opts[k]=nil end
   for k,v in pairs(options) do opts[k]=v end
@@ -314,11 +367,16 @@ local function sourceWindow(screen,title,plan,presenter,hostShown,options,body,k
   opts.fit,opts.grow,opts.panel=false,fit,false
   -- Tell tabs have an explicit close even though plain chat is not closable.
   opts.onClose=options.onClose and a.close or nil
+  if (screen=="InventoryWindow" or opts.rollup) and metrics.minimize and base.SetRolled and opts.rollup~=false then
+    opts.rollup=true
+    a.titleHeight=metrics.top+metrics.bottom
+  end
   opts.titleHeight=a.titleHeight
   opts.rollup=opts.rollup and a.titleHeight>0
   if presenter.Resize and opts.onResize then opts.onResize=a.resize end
   if a.fields.Style_Sizable==false then opts.resizable=nil end
   if opts.resizable then
+    if a.grow and presenter.Grow and not opts.onResize then opts.grow=a.grow end
     a.minimum[1]=math.min(plan.rect.w,opts.resizable[1])
     a.minimum[2]=math.min(plan.rect.h,opts.resizable[2])
     opts.resizable=a.minimum
@@ -364,6 +422,12 @@ local function bridge(original, kind)
     -- Placement and binding previews own their hit boxes, including bars
     -- which are hidden in play. Never turn an editor click into a live cast.
     if options.editorHandle then return managed(original,screen,title,options,body) end
+    -- Keep a route back even if every source window has been hidden.
+    if screen=="LayoutProfilesWindow" and context.layoutMenu and ownsBodies then
+      local a=adapter(screen,options,nil,true)
+      options.menu,a.busy=a.menu,true
+      return finishModern(a,pcall(managed,original,screen,title,options,body))
+    end
     local plan, appearance, why
     local hostShown=screen and API.windows.Shown(screen)
     local shown=screen and (options.shown==true or hostShown)

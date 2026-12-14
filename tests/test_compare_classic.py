@@ -76,6 +76,48 @@ class CompareClassicTest(unittest.TestCase):
         write(self.actual, size=(4, 5))
         self.assertIn("dimensions: classic=(5, 4) candidate=(4, 5)", self.subset())
 
+    def test_control_matrix_has_one_original_scale_pair_per_scene_and_state(self):
+        for path in (self.reference, self.actual):
+            path.unlink()
+            for scene in ("combo", "slider"):
+                for state in ("normal", "hovered", "pressed", "disabled"):
+                    write(path.with_name(f"{scene}-{state}.png"))
+        options = ("--skins", "default", "--scenes", "combo", "slider",
+                   "--states", "normal", "hovered", "pressed", "disabled")
+        self.assertIn("8/8 exact pairs", self.run_check(*options, expected=0))
+        self.actual.with_name("slider-disabled.png").unlink()
+        write(self.actual.with_name("combo-pressed.png"), size=(6, 4))
+        out = self.run_check(*options)
+        self.assertIn("slider-disabled.png", out)
+        self.assertIn("combo-pressed.png dimensions", out)
+        self.assertIn("6/8 exact pairs", out)
+
+    def test_overlapping_or_invalid_state_names_are_rejected(self):
+        for states in (("hovered", "HOVERED"), ("../pressed",), ("menu-active", "active")):
+            self.run_check("--scenes", "frame", "frame-menu", "--states", *states, expected=2)
+
+    def test_optional_distinct_state_gate_compares_decoded_pixels_within_each_scene(self):
+        for path in (self.reference, self.actual):
+            path.unlink()
+            for scene in ("arrow", "button"):
+                write(path.with_name(f"{scene}-normal.png"))
+                write(path.with_name(f"{scene}-hovered.png"), "RGBA")
+        options = ("--skins", "default", "--scenes", "arrow", "button", "--states", "normal", "hovered")
+        self.assertIn("4/4 exact pairs", self.run_check(*options, expected=0))
+        output = self.run_check(*options, "--distinct-states")
+        self.assertEqual(output.count("duplicate state pixels"), 4)
+        with Image.open(self.reference.with_name("arrow-normal.png")) as source:
+            source.putpixel((1, 1), (40, 16, 81))
+            for path in (self.reference, self.actual):
+                for scene in ("arrow", "button"):
+                    source.save(path.with_name(f"{scene}-hovered.png"))
+                if path == self.reference:
+                    output = self.run_check(*options, "--distinct-states")
+                    self.assertEqual(output.count("duplicate state pixels"), 2)
+        self.assertIn("4/4 exact pairs", self.run_check(*options, "--distinct-states", expected=0))
+        for states in ((), ("--states", "normal")):
+            self.run_check("--scenes", "arrow", "--distinct-states", *states, expected=2)
+
     def test_missing_extra_and_unselected_files_rejected(self):
         self.actual.rename(self.actual.with_name("other.png"))
         write(self.classic / "unknown/hud.png")

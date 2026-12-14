@@ -6,6 +6,9 @@ local instances = {} -- private to this renderer module/environment; never write
 local unpack = table.unpack
 local EMPTY = {} -- read-only default for missing source tables
 local WHITE = {1, 1, 1, 1}
+-- Inventory captions in the classic client share this neutral ink, even
+-- on skins with a saturated default label color. Explicit colors still win.
+local classicTitle={192/255,192/255,192/255,1}
 local retainedGroups=setmetatable({},{__mode="k"})
 local DEFAULT = {text={0.92,0.92,0.9,1}, disabled={0.5,0.5,0.5,1}, background={0.08,0.08,0.09,0.96},
                  border={0.42,0.42,0.4,1}, hp={0.68,0.13,0.1,1}, mana={0.12,0.25,0.72,1}}
@@ -18,7 +21,7 @@ local supported = {Screen=true, Page=true, TabBox=true, Label=true, StaticText=t
 -- borrow its draw rectangles. General draws and visitors still own theirs.
 local placementPool,activePlacements={},{}
 local activeFrame,paintFilter,paintProvider,borrowDrawRects
-local underlayPrefix,cullClipped
+local underlayPrefix,cullClipped,passiveHotbar
 local clipLeft,clipTop,clipRight,clipBottom
 local drawClipDepth=0
 local function borrowPlacements()
@@ -460,6 +463,32 @@ local function image(instance, name, clock, entry)
   return texture,w,h
 end
 
+-- Duxa names the four book panels differently from its inherited Default
+-- layout. Permit only those exact single-frame pairs whose sheet and crop
+-- still agree. Never remap the missing file itself or an unrelated sprite.
+local function bookPanel(instance,name,part,clock,entry)
+  local panel=name:match("^A_Book([1-4])$")
+  if not panel then return end
+  entry=entry or find(instance,"images",part.image)
+  if not entry or not entry.path or entry.path:lower()~="uifiles/duxaui-stock/default_book0"..panel..".tga" then return end
+  local source=find(instance,"animations",name)
+  local donor=find(instance,"animations","Default_SpellBook"..panel)
+  if not source or #(source.frames or EMPTY)~=1 or not donor or #(donor.frames or EMPTY)~=1
+      or truth(donor.grid) then return end
+  local frame=donor.frames[1]
+  local a,b=part.rect,frame.rect
+  if not a or not b or a.x~=b.x or a.y~=b.y or a.w~=b.w or a.h~=b.h then return end
+  local sheet=find(instance,"images",frame.image)
+  if not sheet or not sheet.interface_path or not sheet.path
+      or sheet.path:lower()~="uifiles/default/default_spellbook0"..panel..".tga"
+      or sheet.width~=entry.width or sheet.height~=entry.height then return end
+  local texture,w,h,cell=image(instance,frame.image,clock,sheet)
+  if texture and w==sheet.width and h==sheet.height then
+    emit(instance,"book-panel:"..name,"Using compatible Default artwork for "..name..": "..sheet.path)
+    return texture,w,h,cell
+  end
+end
+
 local function finite(value)
   local n=tonumber(value)
   return n and n==n and n~=math.huge and n~=-math.huge and n or nil
@@ -489,6 +518,7 @@ local function resolveAnimation(instance,name,at,clock)
   end
   local part=frame(animation,at)
   local texture,tw,th,cell=image(instance,part and part.image or name,clock)
+  if not texture and part then texture,tw,th,cell=bookPanel(instance,name,part,clock) end
   if not texture or not tw or not th or tw<=0 or th<=0 then return false end
   local u0,v0,u1,v1=spriteUV(instance,name,part,tw,th,cell)
   if u0==false then return false end
@@ -522,11 +552,13 @@ local function refreshSprite(instance,sprite,clock)
   end
   if not sprite.atlas then sprite.texture=nil;return end
   local texture,w,h,cell=image(instance,name,clock,sprite.atlas)
+  if not texture and part then texture,w,h,cell=bookPanel(instance,sprite.name,part,clock,sprite.atlas) end
   if not texture or not w or not h or w<=0 or h<=0 then sprite.texture=nil;return end
   -- Only the texture lease is frame-local. A crop remains valid while both
   -- its selected animation frame and the current atlas dimensions match.
   if sprite.part~=part or sprite.width~=w or sprite.height~=h or sprite.cell~=cell then
     sprite.u0,sprite.v0,sprite.u1,sprite.v1=spriteUV(instance,sprite.name,part,w,h,cell)
+    sprite.uvRevision=(sprite.uvRevision or 0)+1
     sprite.part,sprite.width,sprite.height,sprite.cell=part,w,h,cell
   end
   sprite.texture=sprite.u0~=false and texture or nil
@@ -656,9 +688,10 @@ local function frameInstructions(instance,reference,f,width,height,scale,edgesOn
       return entry.quads
     end
   end
-  local quads={}
+  local quads={contained=true}
   framePieces(instance,f,0,0,width,height,scale,edgesOnly,function(name,x,y,w,h)
     if type(name)=="string" and name~="" and w>0 and h>0 then
+      if x<0 or y<0 or x+w>width or y+h>height then quads.contained=false end
       quads[#quads+1]={packagedSprite(instance,name),x,y,x+w,y+h}
     end
   end)
@@ -669,11 +702,54 @@ local function frameInstructions(instance,reference,f,width,height,scale,edgesOn
   return quads
 end
 
+-- The native layout owns geometry and UVs only. Every texture slot, including
+-- a hole after an eviction, is rewritten before a draw. Keep one small lease
+-- array per variant so the steady path needs no Lua tables or callbacks.
+local function paintLayout(instance,quads,clock,x,y,r,g,b,a)
+  local compile,draw=rawget(ui,"CompileImageLayout"),rawget(ui,"DrawImageLayout")
+  if not compile or not draw then return end
+  local textures=quads.textures
+  if not textures then textures={};quads.textures=textures end
+  local dirty,any=quads.compiler~=compile,false
+  for i,q in ipairs(quads) do
+    local sprite=q[1]
+    if sprite.clock~=clock or sprite.cycle then refreshSprite(instance,sprite,clock) end
+    textures[i]=sprite.texture
+    if sprite.texture then
+      any=true
+      if q[6]~=sprite.uvRevision then dirty=true end
+    end
+  end
+  if not any then return false end
+  if dirty then
+    local records={}
+    for i,q in ipairs(quads) do
+      local s=q[1]
+      if s.texture then
+        records[i]={q[2],q[3],q[4],q[5],s.u0,s.v0,s.u1,s.v1}
+        q[6]=s.uvRevision
+      else
+        -- A later recovery must replace the placeholder UVs even if the
+        -- recovered texture has exactly the same dimensions as the old one.
+        records[i]={q[2],q[3],q[4],q[5],0,0,1,1}
+        q[6]=nil
+      end
+    end
+    local ok,layout=pcall(compile,records)
+    quads.layout,quads.compiler=ok and layout or nil,compile
+  end
+  if quads.layout then return draw(quads.layout,textures,x,y,r,g,b,a) end
+end
+
 local function paintFrame(instance,f,x,y,w,h,tint,scale,edgesOnly,quads)
   local any=false
   if quads then
     local clock=activeFrame or (rawget(ui,"MemoFrame") or ui.GetFrameCount)()
     local r,g,b,a=drawTint(tint)
+    if #quads>=3 then
+      local drawn=paintLayout(instance,quads,clock,x,y,r,g,b,a)
+      if drawn~=nil then return drawn end
+    end
     local draw=ui.DrawImage
     for _,q in ipairs(quads) do
       local sprite=q[1]
@@ -699,6 +775,11 @@ local function drawFrame(instance,reference,x,y,w,h,tint,scale,edgesOnly,cacheIn
   if not f or w<=0 or h<=0 then return false end
   scale=math.max(0,number(scale,1))
   local quads=frameInstructions(instance,reference,f,w,h,scale,edgesOnly,cacheInline)
+  -- Changing the scissor between adjacent sprites splits the host draw list.
+  -- Reuse its current clip only when every cap and overlap fits this frame.
+  if quads and quads.contained then
+    return paintFrame(instance,f,x,y,w,h,tint,scale,edgesOnly,quads)
+  end
   ui.PushClipRect(x,y,x+w,y+h,true)
   local ok,result=pcall(paintFrame,instance,f,x,y,w,h,tint,scale,edgesOnly,quads)
   ui.PopClipRect()
@@ -711,7 +792,7 @@ function R.Frame(instance, reference, box, tint, scale, edgesOnly, cacheInline)
 end
 
 local function filled(box,c) if box.w>0 and box.h>0 then ui.DrawRectFilled(box.x,box.y,box.x+box.w,box.y+box.h,unpack(c)) end end
-local function border(box,c) ui.DrawRect(box.x,box.y,box.x+box.w,box.y+box.h,c[1],c[2],c[3],c[4],0,1) end
+local function border(box,c,alpha) ui.DrawRect(box.x,box.y,box.x+box.w,box.y+box.h,c[1],c[2],c[3],c[4]*(alpha or 1),0,1) end
 
 local function cooldown(box,top,r,g,b,a)
   local bottom=box.y+box.h
@@ -757,7 +838,7 @@ end
 -- The classic window backdrop repeats from the client origin. Crop each
 -- partial tile inside its own atlas cell. Repeating sampler UVs would pick
 -- up adjacent pictures when the packer puts a backdrop on a shared page.
-local function backdrop(instance,f,x,y,w,h,scale,tint)
+local function backdrop(instance,f,x,y,w,h,scale,tint,tile)
   local name=f.Background
   if type(name)~="string" or name=="" or w<=0 or h<=0 then return false end
   local entry=find(instance,"images",name)
@@ -772,12 +853,38 @@ local function backdrop(instance,f,x,y,w,h,scale,tint)
   -- In the bundled templates small backdrops are flat fills or horizontal
   -- scanlines. Both are constant across a row. Only the latter need repeats.
   local dx,dy=tw*scale,th*scale
-  if tw<=32 and th<=32 then
+  if not tile and tw<=32 and th<=32 then
     dx=w
     if name~="Background.tga" and name~="lines.tga" then dy=h end
   end
   if dx<=0 or dy<=0 or math.ceil(w/dx)*math.ceil(h/dy)>1024 then
     dx,dy=w,h
+  end
+  -- A long scrollbar repeats a small gutter many times. The per-transcript
+  -- descriptor owns just its latest geometry. Never retain a texture lease
+  -- as proof that this frame's texture is still valid.
+  if tile and dx>=w and h>2*dy and h<=256*dy then
+    local compile,draw=rawget(ui,"CompileImageLayout"),rawget(ui,"DrawImageLayout")
+    if compile and draw then
+      local batch=f.batch
+      if not batch or batch.w~=w or batch.h~=h or batch.dx~=dx or batch.dy~=dy
+          or batch.u0~=u0 or batch.u1~=u1 or batch.v0~=v0 or batch.v1~=v1 or batch.compiler~=compile then
+        local records={}
+        for i=1,math.ceil(h/dy) do
+          local y0=(i-1)*dy
+          local length=math.min(h-y0,dy)
+          records[i]={0,y0,w,y0+length,u0,v0,u0+(u1-u0)*w/dx,v0+(v1-v0)*length/dy}
+        end
+        local ok,layout=pcall(compile,records)
+        batch={w=w,h=h,dx=dx,dy=dy,u0=u0,u1=u1,v0=v0,v1=v1,compiler=compile,
+          layout=ok and layout or nil,textures={},count=#records}
+        f.batch=batch
+      end
+      if batch.layout then
+        for i=1,batch.count do batch.textures[i]=texture end
+        return draw(batch.layout,batch.textures,x,y,r,g,b,a)
+      end
+    end
   end
   for row=0,math.ceil(h/dy)-1 do
     local top,dh=y+row*dy,math.min(dy,h-row*dy)
@@ -813,11 +920,11 @@ local function paintChrome(instance,box,f,scale,tint,alpha,background,opaque,fra
       any=framed or any
     end
     if not frameOnly and not backgroundOnly and titleHeight and f.Titlebar then
-      any=drawFrame(instance,f.Titlebar,x,y,w,math.max(0,titleHeight),WHITE,scale,nil,cacheInline) or any
+      any=drawFrame(instance,f.Titlebar,x,y,w,math.max(0,titleHeight),tint,scale,nil,cacheInline) or any
     end
   end
   if not framed and not backgroundOnly and drawBorder then
-    border(box,instance.palette.border)
+    border(box,instance.palette.border,alpha)
     emit(instance,"frame-art","The selected frame has incomplete artwork; using a coherent border fallback")
   end
   return any
@@ -911,6 +1018,22 @@ local function measureChrome(plan,instance,scale,override)
       result.close={width=w,height=h,right=right+7*scale,top=titleY+scale}
     end
   end
+  if plan and (plan.item=="InventoryWindow" or plan.item=="ChatWindow") and result.close then
+    -- The title buttons use the inside of the side strips as their origin.
+    -- Classic Inventory places help two pixels before the close button.
+    local help=plan.item=="InventoryWindow" and windowFlag(plan,"Style_Qmarkbox",false) and template(instance,f.QMarkBox)
+    local minimize=windowFlag(plan,"Style_Minimizebox",false) and template(instance,f.MinimizeBox)
+    if help then
+      local w,h=size(help.Normal)
+      if w>0 and h>0 then
+        result.help={width=w,height=h,right=result.close.right+result.close.width+2*scale,top=result.close.top}
+      end
+    end
+    if minimize then
+      local w,h=size(minimize.Normal)
+      if w>0 and h>0 then result.minimize={width=w,height=h,left=left+8*scale,top=titleY+2*scale} end
+    end
+  end
   return result
 end
 function R.ChromeInsets(plan,instance,scale,opts)
@@ -934,20 +1057,42 @@ end
 local function paintCaption(title,outer,metrics,plan,opts,palette,alpha)
   title=tostring(title)
   local tw,th=ui.CalcTextSize(title)
-  local l=metrics.left+metrics.titleLeft
-  local close=metrics.close
+  local container=plan and plan.item=="ContainerWindow"
+  local l=metrics.left+(container and 0 or metrics.titleLeft)
+  local close=opts.close~=false and metrics.close
   local r=math.max(metrics.right+metrics.titleRight,close and close.right+close.width or 0)
+  if opts.help and metrics.help then r=math.max(r,metrics.help.right+metrics.help.width) end
+  if opts.minimize and metrics.minimize then l=math.max(l,metrics.minimize.left+metrics.minimize.width) end
   local x=outer.x+l;local width=math.max(0,outer.w-l-r)
   local y=outer.y+metrics.titleY
-  local captionColor=opts.titleColor or (plan and plan.colors or EMPTY).Text
+  -- In Classic the close button shifts Inventory's caption left, except
+  -- when a minimize button balances it on the opposite side.
+  local inventory=plan and plan.item=="InventoryWindow"
+  local reserve=(inventory or container) and close and not metrics.minimize
+    and close.right+close.width-metrics.right or 0
+  local colors=plan and plan.colors or EMPTY
+  local sourceTitle=inventory or container or plan and plan.item=="ChatWindow"
+  local captionColor=opts.titleColor or colors.TextColor or colors.Text or sourceTitle and classicTitle
+  -- The host face puts the baseline two design pixels lower in the same
+  -- strip. Preserve the user's actual font size, including the text floor.
+  local lift=inventory and metrics.titleFont==3 and 2*(opts.s or outer.s or 1) or 0
   local cr,cg,cb,ca
   if type(captionColor)=="table" then cr,cg,cb,ca=components(captionColor)
   else cr,cg,cb,ca=unpack(palette.text) end
   ui.PushClipRect(x,y,x+width,y+metrics.titleHeight,true)
-  local ok,why=pcall(ui.DrawText,math.max(x,outer.x+(outer.w-tw)/2),
-    y+math.max(0,(metrics.titleHeight-th)/2),cr,cg,cb,ca*alpha,title)
+  local ok,why=pcall(ui.DrawText,math.max(x,outer.x+(outer.w-tw-reserve)/2),
+    y+math.max(0,(metrics.titleHeight-th)/2-lift),cr,cg,cb,ca*alpha,title)
   ui.PopClipRect()
   if not ok then error(why,0) end
+end
+
+local function titleButton(instance,ref,outer,box,enabled,hover,pressed,tint)
+  local c=template(instance,ref) or EMPTY
+  local state=enabled==false and c.Disabled
+    or pressed and (hover and c.PressedFlyby or c.Pressed)
+    or hover and c.Flyby or c.Normal
+  local x=box.left or outer.w-box.right-box.width
+  drawAnimation(instance,state or c.Normal,outer.x+x,outer.y+box.top,box.width,box.height,tint)
 end
 
 -- Pure drawing only. The owner registers movement/close inputs before calling
@@ -965,12 +1110,13 @@ function R.WindowChrome(plan,title,outer,instance,opts)
       math.max(0,outer.w-metrics.left-metrics.right),metrics.titleArtHeight,tint,s,nil,true)
     local close=metrics.close
     if close and opts.close~=false then
-      local c=template(instance,f.CloseBox) or EMPTY
-      local state=opts.closeEnabled==false and c.Disabled
-        or opts.closePressed and (opts.closeHovered and c.PressedFlyby or c.Pressed)
-        or opts.closeHovered and c.Flyby or c.Normal
-      drawAnimation(instance,state or c.Normal,outer.x+outer.w-close.right-close.width,
-        outer.y+close.top,close.width,close.height,tint)
+      titleButton(instance,f.CloseBox,outer,close,opts.closeEnabled,opts.closeHovered,opts.closePressed,tint)
+    end
+    if metrics.help and opts.help then
+      titleButton(instance,f.QMarkBox,outer,metrics.help,true,opts.helpHovered,opts.helpPressed,tint)
+    end
+    if metrics.minimize and opts.minimize then
+      titleButton(instance,f.MinimizeBox,outer,metrics.minimize,true,opts.minimizeHovered,opts.minimizePressed,tint)
     end
     if plan and plan.text and plan.text~="" and
       (fixedCaption[plan.item] or (plan.item=="TargetWindow" and title=="Target")) then title=plan.text end
@@ -1099,6 +1245,10 @@ function R.PaintText(screen,node,box,instance,value)
   local enabled=B.State(screen,node)
   text(instance,node,box,value~=nil and value or caption,enabled==false and instance.palette.disabled
     or B.Color(screen,node,nil,instance.controlTint) or tint or (node.colors or EMPTY).TextColor)
+  -- Pointer coordinates make a cached window repaint continuously. Only the
+  -- frontmost hovered window can own this label's tooltip.
+  local hovered=rawget(ui,"IsWindowHovered")
+  if hovered and not hovered(flag("HoveredFlags","ChildWindows")) then return end
   local mx,my=ui.GetMousePos()
   if mx>=box.x and mx<box.x+box.w and my>=box.y and my<box.y+box.h then
     local tip=B.Tooltip(screen,node);if tip~="" then ui.SetTooltip(tip) end
@@ -1669,7 +1819,12 @@ local function drawHot(instance,screen,node,box)
   local targetScreen,targetId=rec.targetScreen,rec.targetId
   local info=B.Call("hotbars","Info",targetScreen,targetId,rec.hotInfo) or EMPTY
   local enabled=info.enabled~=false
-  local clicked,hover,pressed=hit(rec.hotHit,box,enabled)
+  local interactive=not passiveHotbar or rec.right or rec.hotActive
+  local clicked,hover,pressed=false,false,false
+  if interactive then
+    clicked,hover,pressed=hit(rec.hotHit,box,enabled)
+    rec.hotActive=pressed
+  end
   buttonArt(instance,node,box,hover,pressed,info.checked,enabled)
   local tint=info.tint
   if type(info.tex)=="string" then R.Animation(instance,info.tex,box,tint or (info.iconAlpha and {1,1,1,info.iconAlpha} or WHITE))
@@ -1694,6 +1849,7 @@ local function drawHot(instance,screen,node,box)
   end
   local key=B.Call("windows","Text",targetScreen,targetId)
   if key and key~="" then text(instance,hotCountLabel,box,key,WHITE,nil,-4*box.s,box.s) end
+  if not interactive then return end
   local tip=info.tooltip or info.label
   if ui.IsItemClicked(ui.Mouse.Left) then rec.dragged=false end
   if enabled and pressed and B.Drag(targetScreen,rec.dragNode) then rec.dragged=true end
@@ -1723,7 +1879,11 @@ local styleColors={
   {"Text","text"},{"TextDisabled","disabled"},{"FrameBg","field"},{"Button","background"},
   {"ButtonHovered","border"},{"ButtonActive","border"},{"Header","border"},{"HeaderHovered","border"},
   {"HeaderActive","border"},{"Border","outline"},
+  {"FrameBgHovered","hover"},{"FrameBgActive","outline"},{"PopupBg","popup"},
+  {"ScrollbarBg","field"},{"ScrollbarGrab","outline"},{"ScrollbarGrabHovered","grabHover"},
+  {"ScrollbarGrabActive","grabActive"},
 }
+local fieldInk={field=.1,outline=.32,hover=.2,grabHover=.48,grabActive=.64,popup=0}
 local roundingVars={"FrameRounding","WindowRounding","ChildRounding","PopupRounding","TabRounding","GrabRounding","ScrollbarRounding"}
 local paletteRoles={"text","disabled","background","border"}
 local styleTokens={}
@@ -1749,10 +1909,10 @@ local function buildStyle(instance)
     if ui.Col and ui.Col[name] then
       local at=#colors+1
       colors[at]=ui.Col[name]
-      if role=="field" or role=="outline" then
+      local ink=fieldInk[role]
+      if ink then
         local bg,text=p.background,p.text
-        local base,ink=.9,.1
-        if role=="outline" then base,ink=.68,.32 end
+        local base=1-ink
         colors[at+1],colors[at+2],colors[at+3],colors[at+4]=bg[1]*base+text[1]*ink,
           bg[2]*base+text[2]*ink,bg[3]*base+text[3]*ink,1
       else
@@ -1795,9 +1955,130 @@ function R.PopStyle(token)
   if token and token.colors>0 then ui.PopStyleColor(token.colors) end
 end
 
+-- Keep host-owned cursor, IME, popup and table scrolling behavior. The
+-- selected XML supplies font, control height and vertical scroll rail size.
+local function pushField(instance,node,box,singleLine)
+  local token=R.PushStyle(instance)
+  ui.PushFont(font(instance,node))
+  local fields=node.fields or EMPTY
+  local draw=template(instance,fields.DrawTemplate) or template(instance,(node.art or EMPTY).drawTemplate)
+  local vars,line=0
+  if singleLine and ui.StyleVar.FramePadding then
+    local _,height=ui.CalcTextSize("Ag")
+    line=height
+    ui.PushStyleVar(ui.StyleVar.FramePadding,2*box.s,math.max(0,(box.h-height)/2))
+    vars=1
+  end
+  if draw and ui.StyleVar.ScrollbarSize then
+    local rail=template(instance,draw.VSBTemplate)
+    local up=rail and template(instance,rail.UpButton)
+    local width=up and natural(instance,up.Normal)
+    if width and width>0 and width<=box.w/box.s then
+      ui.PushStyleVar(ui.StyleVar.ScrollbarSize,width*box.s)
+      vars=vars+1
+    end
+  end
+  return token,vars,draw,line
+end
+local function popField(token,vars)
+  if vars>0 then ui.PopStyleVar(vars) end
+  ui.PopFont()
+  R.PopStyle(token)
+end
+
+-- Chat retains the host's text editor (IME, history and link insertion).
+-- The XML supplies the field face and outline around that same editor.
+function R.BeginChatInput(instance,node,box)
+  local token,vars,draw=pushField(instance,node,box,true)
+  -- The standard chat editor has its inner outline even when the generic
+  -- control default is false. Honor an explicit opt-out on the editbox.
+  local border=rawget(node.fields or EMPTY,"Style_Border")
+  if draw and (border==nil or truth(border)) then
+    drawFrame(instance,draw.Border,box.x,box.y,box.w,box.h,WHITE,box.s,true,true)
+  end
+  local clear=draw and windowFlag(node,"Style_Transparent",false) and ui.Col.FrameBg
+  if clear then ui.PushStyleColor(clear,0,0,0,0) end
+  return token,vars,clear
+end
+function R.EndChatInput(token,vars,clear)
+  if clear then ui.PopStyleColor(1) end
+  popField(token,vars)
+end
+
+-- The child window is still the scroll model. Keep wheel, paging, links
+-- and follow-tail there. Only replace the rail when its authored buttons
+-- and thumb are available and the child can hide its own scrollbar.
+function R.ChatRegion(instance,node,box,record)
+  local x,y,w,h,s=box.x,box.y,box.w,box.h,box.s or 1
+  local fields=node.fields or EMPTY
+  local f=template(instance,fields.DrawTemplate) or template(instance,(node.art or EMPTY).drawTemplate)
+  if not f then return x,y,w,h,0 end
+  if truth(fields.Style_Border) and drawFrame(instance,f.Border,x,y,w,h,WHITE,s,true,true) then
+    local m=R.ChromeInsets(node,instance,s)
+    x,y=x+m.left,y+m.top
+    w,h=math.max(1,w-m.left-m.right),math.max(1,h-m.top-m.bottom)
+  end
+  local flags=rawget(ui,"WindowFlags")
+  local rail=truth(fields.Style_VScroll) and flags and flags.NoScrollbar and template(instance,f.VSBTemplate)
+  if not rail then return x,y,w,h,0 end
+  local up,down,thumb=template(instance,rail.UpButton),template(instance,rail.DownButton),template(instance,rail.Thumb)
+  if not up or not down or not thumb or not thumb.Middle then return x,y,w,h,0 end
+  local uw,uh=natural(instance,up.Normal)
+  local dw,dh=natural(instance,down.Normal)
+  local _,top=natural(instance,thumb.Top)
+  local _,bottom=natural(instance,thumb.Bottom)
+  local _,middle=natural(instance,thumb.Middle)
+  local width=math.max(uw,dw)*s
+  local track=h-(uh+dh)*s
+  local minSize=(top+bottom+middle)*s
+  if uw<=0 or dw<=0 or uh<=0 or dh<=0 or middle<=0 or w<=width or track<=minSize then return x,y,w,h,0 end
+  local clock=activeFrame or (rawget(ui,"MemoFrame") or ui.GetFrameCount)()
+  if not resolveAnimation(instance,up.Normal,nil,clock) or not resolveAnimation(instance,down.Normal,nil,clock)
+      or not resolveAnimation(instance,thumb.Middle,nil,clock) then return x,y,w,h,0 end
+  local rx,ry=x+w-width,y+uh*s
+  local maximum=record.scrollMax or 0
+  local current=clamp(record.scrollY or 0,0,maximum)
+  local size=math.max(minSize,track*h/(h+maximum))
+  local thumbY=ry+(maximum>0 and current/maximum*(track-size) or 0)
+  local hover,active,mouse,nextY=false,false,0
+  if maximum>0 then
+    ui.SetCursorScreenPos(rx,y)
+    ui.InvisibleButton("##source-chat-scroll",width,h)
+    hover,active=ui.IsItemHovered(),ui.IsItemActive()
+    if hover or active then
+      local _,my=ui.GetMousePos();mouse=my
+      if hover and ui.IsMouseClicked(ui.Mouse.Left) then
+        record.grab=nil
+        local step=record.fontHeight or 1
+        if mouse<ry then nextY=current-step
+        elseif mouse>=ry+track then nextY=current+step
+        elseif mouse<thumbY then nextY=current-h
+        elseif mouse>=thumbY+size then nextY=current+h
+        else record.grab=mouse-thumbY end
+      end
+      if active and record.grab and track>size then nextY=maximum*(mouse-record.grab-ry)/(track-size) end
+    end
+  end
+  if not active then record.grab=nil end
+  if nextY then nextY=clamp(nextY,0,maximum) end
+  if record.rail~=rail then
+    record.rail=rail
+    record.gutter={Background=rail.MiddleTextureInfo}
+  end
+  backdrop(instance,record.gutter,rx,ry,width,track,s,rail.MiddleTint or WHITE,true)
+  local overUp,overDown=hover and mouse<ry,hover and mouse>=ry+track
+  local u=buttonStateArt(up,"",active and overUp,overUp,maximum>0)
+  local d=buttonStateArt(down,"",active and overDown,overDown,maximum>0)
+  if not drawAnimation(instance,u,rx,y,width,uh*s) then drawAnimation(instance,up.Normal,rx,y,width,uh*s) end
+  if not drawAnimation(instance,d,rx,ry+track,width,dh*s) then drawAnimation(instance,down.Normal,rx,ry+track,width,dh*s) end
+  if maximum>0 then drawFrame(instance,thumb,rx,thumbY,width,size,WHITE,s,false,true) end
+  return x,y,w-width,h,flags.NoScrollbar,nextY
+end
+
 local function drawEdit(instance,screen,node,box)
   local enabled=B.State(screen,node);local f=node.fields or {};point(box);ui.SetNextItemWidth(box.w)
-  local token=R.PushStyle(instance);ui.BeginDisabled(not enabled)
+  local multiline=truth(f.Style_Multiline) or truth(f.Multiline)
+  local token,vars=pushField(instance,node,box,not multiline);ui.BeginDisabled(not enabled)
   local value,changed
   local current=B.Text(screen,node)
   local capacity=number(f.MaxChars,4096);if capacity<=0 then capacity=4096 end;capacity=clamp(capacity,1,65535)
@@ -1810,7 +2091,7 @@ local function drawEdit(instance,screen,node,box)
       ui.SetKeyboardFocusHere();window.focusPending=false
     end
   end
-  if truth(f.Style_Multiline) or truth(f.Multiline) then
+  if multiline then
     value,changed=ui.InputTextMultiline("##edit:"..B.Id(node),current,capacity,box.w,box.h,
       truth(f.Style_ReadOnly) and flag("InputTextFlags","ReadOnly") or 0)
   else
@@ -1821,7 +2102,7 @@ local function drawEdit(instance,screen,node,box)
   end
   if value~=current and enabled then B.Call("windows","SetText",screen,B.Id(node),value) end
   if behavior and behavior.enter and changed and enabled then B.Click(screen,node,"left") end
-  ui.EndDisabled();R.PopStyle(token);tooltip(screen,node)
+  ui.EndDisabled();popField(token,vars);tooltip(screen,node)
 end
 local function drawSlider(instance,screen,node,box)
   local enabled,_,value,count=B.State(screen,node)
@@ -1843,14 +2124,49 @@ end
 local function drawCombo(instance,screen,node,box)
   local choices,picked=B.Call("windows","ComboInfo",screen,B.Id(node));choices=choices or {};picked=picked or -1
   local enabled=B.State(screen,node);point(box);ui.SetNextItemWidth(box.w)
-  local token=R.PushStyle(instance);ui.BeginDisabled(not enabled)
-  if ui.BeginCombo("##combo:"..B.Id(node),choices[picked+1] or B.Text(screen,node)) then
+  local token,vars,draw,line=pushField(instance,node,box,true)
+  local fields=node.fields or EMPTY
+  local preview=tostring(choices[picked+1] or B.Text(screen,node) or "")
+  local button=template(instance,fields.Button)
+  local normal=buttonPart(button or EMPTY,"Normal","")
+  local flags=rawget(ui,"ComboFlags")
+  local w,h=natural(instance,normal)
+  w,h=w*box.s,h*box.s
+  local custom=normal and flags and flags.NoArrowButton and w>0 and w<=box.w and h>0
+      and resolveAnimation(instance,normal,nil,activeFrame or (rawget(ui,"MemoFrame") or ui.GetFrameCount)())
+  local limit=number(fields.ListHeight)*box.s
+  if limit>0 and rawget(ui,"SetNextWindowSizeConstraints") then
+    ui.SetNextWindowSizeConstraints(box.w,0,math.max(box.w,65535),math.max(limit,box.h))
+  end
+  ui.BeginDisabled(not enabled)
+  local open=ui.BeginCombo("##combo:"..B.Id(node),custom and "" or preview,custom and flags.NoArrowButton or 0)
+  if open then
     for i,caption in ipairs(choices) do
       if ui.Selectable(tostring(caption).."##"..i,i-1==picked) and enabled then B.Call("windows","ComboSelect",screen,B.Id(node),i-1) end
     end
     ui.EndCombo()
   end
-  ui.EndDisabled();R.PopStyle(token);tooltip(screen,node)
+  ui.EndDisabled()
+  if custom then
+    local hover=not open and ui.IsItemHovered()
+    local arrow=buttonStateArt(button,"",open or ui.IsItemActive(),hover,enabled)
+    if draw then
+      paintChrome(instance,box,draw,box.s,WHITE,1,nil,false,false,false,truth(fields.Style_Border),nil,true)
+    end
+    local x=box.x+box.w-w
+    local y=box.y+(box.h-h)/2
+    if not drawAnimation(instance,arrow,x,y,w,h) then drawAnimation(instance,normal,x,y,w,h) end
+    local left=box.x+2*box.s
+    if preview~="" and left<x then
+      if not line then local _,height=ui.CalcTextSize("Ag");line=height end
+      local r,g,b,a=components(enabled and ((node.colors or EMPTY).TextColor or instance.palette.text) or instance.palette.disabled)
+      ui.PushClipRect(left,box.y,x,box.y+box.h,true)
+      ui.DrawText(left,box.y+(box.h-line)/2,r,g,b,a,preview)
+      ui.PopClipRect()
+    end
+  end
+  popField(token,vars)
+  if not open then tooltip(screen,node) end
 end
 local function listRow(instance,screen,node,row,selected,multi,columns,box,height)
   local texts,r,g,b,texture,u0,v0,u1,v1=B.Call("windows","ListRow",screen,B.Id(node),row)
@@ -1892,7 +2208,7 @@ end
 local function drawList(instance,screen,node,box)
   local rows,columns,selected,labels,widths,multi=B.Call("windows","ListInfo",screen,B.Id(node))
   rows=number(rows);columns=math.max(1,number(columns,1));labels=labels or {};widths=widths or {}
-  local token=R.PushStyle(instance);point(box);ui.BeginDisabled(B.State(screen,node)==false)
+  local token,vars=pushField(instance,node,box,false);point(box);ui.BeginDisabled(B.State(screen,node)==false)
   local flags=flag("TableFlags","ScrollY")|flag("TableFlags","RowBg")|flag("TableFlags","Resizable")
   if ui.BeginTable("##list:"..B.Id(node),columns,flags,box.w,box.h) then
     for c=1,columns do
@@ -1912,7 +2228,7 @@ local function drawList(instance,screen,node,box)
     if last<rows-1 then ui.TableNextRow();ui.TableNextColumn();ui.Dummy(0,(rows-last-1)*height) end
     ui.EndTable()
   end
-  ui.EndDisabled();R.PopStyle(token)
+  ui.EndDisabled();popField(token,vars)
 end
 local function drawStml(instance,screen,node,box)
   -- This helper is loaded only while drawing, after the host theme finished initializing.
@@ -3160,7 +3476,17 @@ function R.Draw(screen,plan,instance,target,adapter,skipPaint,viewport)
   clipLeft,clipTop,clipRight,clipBottom=viewport.x,viewport.y,viewport.x+viewport.w,viewport.y+viewport.h
   local paint=screen=="GroupWindow" and paintGroup or children
   if screen=="PlayerWindow" and instance.profile.id=="DuxaUI-stock" then paint=paintDuxaPlayer end
+  -- Packed bars use explicit placements. Omit invisible input items only
+  -- on a quiet, unhovered bar. Keep all face, timer and key-map reads live.
+  -- A press begun here still gets its drag or release outside the window.
+  local outerHotbar=passiveHotbar
+  passiveHotbar=adapter and not owned and plan._packColorsNormalized and screen:match("^HotButtonWnd%d*$")
+    and rawget(ui,"IsWindowHovered") and not ui.IsWindowHovered(flag("HoveredFlags","ChildWindows"))
+    and not ui.IsMouseDown(ui.Mouse.Left) and not ui.IsMouseReleased(ui.Mouse.Left)
+    and not ui.IsMouseDown(ui.Mouse.Right) and not ui.IsMouseReleased(ui.Mouse.Right)
+    and not ui.GetIO().nav_active
   local success,drawError=presenterCall(screen,paint,instance,screen,plan,target)
+  passiveHotbar=outerHotbar
   paintFilter,borrowDrawRects,paintProvider=outerPaintFilter,outerBorrowed,outerPositions
   underlayPrefix,cullClipped=prefix,cull
   clipLeft,clipTop,clipRight,clipBottom=left,top,right,bottom

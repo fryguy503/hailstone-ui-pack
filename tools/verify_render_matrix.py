@@ -16,12 +16,16 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 from concurrent.futures import ThreadPoolExecutor
+from decimal import Decimal
+from statistics import median
 
 
 PRIORITY = ("default", "duxaui-stock", "nemesis-stock", "vert-stock")
 METRICS = ("lua.p50", "lua.p95", "lua.p99", "lua.allocB", "vertices", "commands")
 SCENES = ("hud20", "hud20-dynamic", "inventory")
+HUD_BUDGET = {"hud20": ("lua.p50", Decimal("1.10")), "hud20-dynamic": ("lua.p95", Decimal("1.20"))}
 VERIFY_PACK = """assert(not hs.UI.plugins.Get("plugin:ui-pack-native"))
 local context = assert(rawget(_G, "hailstone_skin_context"))
 return "ok " .. string.lower(context.profile.id)
@@ -43,6 +47,65 @@ def write_csv(path, rows):
         writer = csv.DictWriter(file, fieldnames=rows[0])
         writer.writeheader()
         writer.writerows(rows)
+
+
+def evaluate_budget(rows, skins):
+    """Score already verified cached HUD samples, including csv.DictReader rows.
+
+    Use one shared Modern control series per scene. The caller verifies replay
+    in each fixture log before supplying the timings. A trial ID is optional
+    for independent sweeps. Reject incomplete or malformed comparisons.
+    """
+    skins = list(skins)
+    if (not skins or any(not isinstance(skin, str) or not skin.strip() or skin.casefold() == "modern" for skin in skins)
+            or len({skin.casefold() for skin in skins}) != len(skins)):
+        raise ValueError("Expected a nonempty list of unique candidate skins separate from Modern")
+    samples = {}
+    trials = set()
+    for row in rows:
+        scene, variant = row.get("scene"), row.get("variant")
+        if scene not in HUD_BUDGET or variant not in ("modern", "new"):
+            continue
+        skin = None if variant == "modern" else row.get("skin")
+        if variant == "new" and skin not in skins:
+            continue
+        key = scene, skin
+        label = f"{scene} {skin or 'Modern'}"
+        if row.get("cached_hud", True) not in (True, "True", "1"):
+            raise ValueError(f"Uncached sample for {label}")
+        if "trial" in row:
+            trial = str(row["trial"])
+            if (key, trial) in trials:
+                raise ValueError(f"Duplicate trial {trial} for {label}")
+            trials.add((key, trial))
+        metric = HUD_BUDGET[scene][0]
+        try:
+            value = float(row[metric])
+        except (KeyError, TypeError, ValueError, OverflowError) as exc:
+            raise ValueError(f"Missing or invalid {metric} for {label}") from exc
+        if not math.isfinite(value) or value <= 0 or isinstance(row[metric], bool):
+            raise ValueError(f"Expected finite positive {metric} for {label}, got {value}")
+        # Preserve the fixture's decimal rounding at the inclusive thresholds.
+        samples.setdefault(key, []).append(Decimal(str(value)))
+
+    results = []
+    for skin in skins:
+        for scene, (metric, limit) in HUD_BUDGET.items():
+            control = samples.get((scene, None))
+            candidate = samples.get((scene, skin))
+            if not control:
+                raise ValueError(f"Missing Modern control for {scene}")
+            if not candidate:
+                raise ValueError(f"Missing candidate {skin} for {scene}")
+            baseline, measured = median(control), median(candidate)
+            ratio = float(measured / baseline)
+            if not math.isfinite(ratio) or ratio <= 0:
+                raise ValueError(f"Invalid {metric} ratio for {skin} in {scene}")
+            results.append(dict(skin=skin, scene=scene, metric=metric,
+                                modern_trials=len(control), candidate_trials=len(candidate),
+                                modern_ms=float(baseline), candidate_ms=float(measured),
+                                ratio=ratio, limit=float(limit), passed=measured <= baseline * limit))
+    return results
 
 
 def check_replay(output, replay, log):
@@ -80,10 +143,13 @@ def paint(args, profile, folder, skin, scene, frames, size=(1920, 1080), scale=1
         raise RuntimeError(f"{skin} {scene} failed. See {log}")
     if args.timing_workers > 1 and not capture and "TIMING serialized core mask " not in output:
         raise RuntimeError(f"Fixture does not support serialized timing on a reserved core: {log}")
-    if replay is not None:
+    if replay is not None and (getattr(args, "mode", None) != "performance" or scene in HUD_BUDGET):
         check_replay(output, replay, log)
-    stats = next(line for line in output.splitlines() if line.startswith("RESULT ")).split()
-    return {key: float(stats[stats.index(key) + 1]) for key in METRICS}
+    try:
+        stats = next(line for line in output.splitlines() if line.startswith("RESULT ")).split()
+        return {key: float(stats[stats.index(key) + 1]) for key in METRICS}
+    except (StopIteration, IndexError, ValueError) as exc:
+        raise RuntimeError(f"Missing or invalid fixture results in {log}") from exc
 
 
 ASSET_NAME = re.compile(r"[0-9a-f]{64}\.png")
@@ -171,17 +237,29 @@ def compare_triangles(reference, candidate, skin, old, new):
     remapped = []
     maximum_error = 0.0
     triangles = 0
+    owner = "unlabelled draw list"
     with (old/"visible-stream.txt").open(encoding="utf-8") as before, (new/"visible-stream.txt").open(encoding="utf-8") as after:
         for a, b in zip_longest(before, after):
+            if a and a.startswith("LIST "):
+                # Prefer ImGui's stable ID over a chat title or character name.
+                owner = a[5:].strip().rsplit("###", 1)[-1]
             if a and a.startswith("TRI "):
                 triangles += 1
             if a == b:
                 continue
+            where = f"{owner}, triangle {triangles}"
             if not a or not b or not a.startswith("TRI ") or not b.startswith("TRI "):
-                raise ValueError("Triangle order, vertex, or window differs")
+                if a and b and a.startswith("V ") and b.startswith("V "):
+                    first, second = a.split(), b.split()
+                    if len(first) == len(second) == 6:
+                        labels = ("x", "y", "u", "v", "color")
+                        for label, left, right in zip(labels, first[1:], second[1:]):
+                            if left != right:
+                                raise ValueError(f"{where}, vertex {label} differs ({left} vs {right})")
+                raise ValueError(f"{where}, triangle order, vertex, or window differs")
             left, right = a.split(), b.split()
             if len(left) != 6 or len(right) != 6 or left[2:] != right[2:] or left[1] == right[1]:
-                raise ValueError("Triangle clipping or identity differs")
+                raise ValueError(f"{where}, triangle clipping or identity differs")
             if not any(page and page[0] == token for page, token in
                        ((installed_page(reference, skin), left[1]), (installed_page(candidate, skin), right[1]))):
                 raise ValueError("Triangle texture changed without a HUD page")
@@ -190,7 +268,7 @@ def compare_triangles(reference, candidate, skin, old, new):
                 v1, v2 = before.readline().split(), after.readline().split()
                 if (len(v1) != 6 or len(v2) != 6 or v1[0] != "V" or
                         v1[:3] != v2[:3] or v1[5:] != v2[5:]):
-                    raise ValueError("Triangle geometry or vertex color differs")
+                    raise ValueError(f"{where}, triangle geometry or vertex color differs")
                 vertices.append(tuple(map(float.fromhex, v1[1:3])))
                 uv_a.append(tuple(map(float.fromhex, v1[3:5])))
                 uv_b.append(tuple(map(float.fromhex, v2[3:5])))
@@ -271,18 +349,28 @@ def appearance(args, skins):
              for size, scale in (((1920, 1080), 1), ((1280, 720), 1.25))]
     cases += [(skin, "hud20-dynamic", (1920, 1080), 1) for skin in PRIORITY]
     cases += [(skin, "inventory", (1600, 900), 0.75) for skin in PRIORITY]
+    rows = []
     with ThreadPoolExecutor(max_workers=args.jobs) as pool:
-        rows = list(pool.map(lambda case: compare(args, case), cases))
-    write_csv(args.output / "summary.csv", rows)
+        for row in pool.map(lambda case: compare(args, case), cases):
+            rows.append(row)
+            write_csv(args.output / "summary.csv", rows)
+            if row["geometry_error"]:
+                print(f"{row['image']} {row['geometry_error']}", file=sys.stderr)
     return all(row["pixels"] and row["geometry"] and row["icons"] for row in rows)
 
 
 def performance(args, skins):
+    budget = getattr(args, "check_budget", False)
+    cached = budget or getattr(args, "cached_hud", False)
+
     def sample(case):
         skin, scene, variant, trial = case
         profile = args.prior if variant == "old" else args.candidate
         folder = args.output / f"{skin}-{variant}-{scene}-{trial}"
-        stats = paint(args, profile, folder, "modern" if variant == "modern" else skin, scene, args.frames)
+        stats = paint(args, profile, folder, "modern" if variant == "modern" else skin, scene, args.frames,
+                      replay=True if cached else None)
+        if cached:
+            stats["cached_hud"] = True
         print(scene, skin, variant, trial, stats["lua.p50"], stats["lua.allocB"], flush=True)
         return dict(skin=skin, scene=scene, variant=variant, trial=trial, **stats)
 
@@ -298,6 +386,11 @@ def performance(args, skins):
             if skin in PRIORITY:
                 for version in reversed(versions):
                     cases.append((skin, scene, version, 2))
+            if budget and scene in HUD_BUDGET:
+                # Match the three Modern controls for every scored skin.
+                if skin not in PRIORITY:
+                    cases.append((skin, scene, "new", 2))
+                cases.append((skin, scene, "new", 3))
             if i + 1 == len(group) // 2: cases.append(("default", scene, "modern", 2))
         cases.append(("default", scene, "modern", 3))
     rows = []
@@ -305,10 +398,21 @@ def performance(args, skins):
         for row in pool.map(sample, cases):
             rows.append(row)
             write_csv(args.output / "samples.csv", rows)
+    if budget:
+        results = evaluate_budget(rows, skins)
+        report = args.output / "budget.csv"
+        write_csv(report, results)
+        failed = [row for row in results if not row["passed"]]
+        for row in failed:
+            print(f"FAIL {row['skin']} {row['scene']} {row['metric']} "
+                  f"{row['candidate_ms']:g} ms vs Modern {row['modern_ms']:g} ms "
+                  f"({row['ratio']}x exceeds {row['limit']:g}x)", file=sys.stderr)
+        print(f"Cached HUD budget {len(results)-len(failed)}/{len(results)} passed. See {report}")
+        return not failed
     return True
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mode", choices=("appearance", "replay", "performance"),
                         help="replay compares the candidate's forced redraw with cached HUD draws")
@@ -317,11 +421,18 @@ def main():
     parser.add_argument("--catalog", type=Path, default=Path(__file__).resolve().parents[1] / "skins.json")
     parser.add_argument("--reference", type=Path, help="Accepted appearance reference profile")
     parser.add_argument("--prior", type=Path, help="Also benchmark four priority skins from this older release")
+    parser.add_argument("--cached-hud", action="store_true",
+                        help="Force replay in performance mode and verify cached draws in both HUD scenes")
+    parser.add_argument("--check-budget", action="store_true",
+                        help="Require each skin's median steady p50 <= 1.10x and changing p95 <= 1.20x Modern "
+                             "over three trials. Implies --cached-hud and writes budget.csv")
     parser.add_argument("--frames", type=int, default=240)
     parser.add_argument("--jobs", type=int, default=3, help="Parallel image comparisons; timings run sequentially")
     parser.add_argument("--timing-workers", type=int, default=1,
                         help="Overlap startup using a fixture with serialized single-core sampling")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
+    if (args.cached_hud or args.check_budget) and args.mode != "performance":
+        parser.error("--cached-hud and --check-budget require performance mode")
     if args.mode == "appearance" and args.reference is None:
         parser.error("appearance requires --reference")
     if args.mode == "replay":
@@ -331,13 +442,21 @@ def main():
     if min(args.frames, args.jobs, args.timing_workers) < 1:
         parser.error("frame and worker counts must be positive")
     ids = [skin["id"].lower() for skin in json.loads(args.catalog.read_text(encoding="utf-8"))["skins"]]
+    if args.check_budget and ("modern" in ids or any(not skin.strip() for skin in ids)):
+        parser.error("a budget requires named candidate skins separate from the Modern control")
     if not set(PRIORITY).issubset(ids) or len(ids) != len(set(ids)):
         parser.error("catalog must contain each priority skin and unique IDs")
     skins = list(PRIORITY) + [name for name in ids if name not in PRIORITY]
     args.output.mkdir(parents=True, exist_ok=False)
     (args.output / "verify-pack.lua").write_text(VERIFY_PACK, encoding="utf-8")
     (args.output / "verify-modern.lua").write_text(VERIFY_MODERN, encoding="utf-8")
-    return 0 if (performance if args.mode == "performance" else appearance)(args, skins) else 1
+    try:
+        return 0 if (performance if args.mode == "performance" else appearance)(args, skins) else 1
+    except (RuntimeError, ValueError) as exc:
+        if not (args.cached_hud or args.check_budget):
+            raise
+        print(f"Cached HUD performance check failed. {exc}", file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":

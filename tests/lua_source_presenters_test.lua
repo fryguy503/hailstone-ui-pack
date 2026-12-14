@@ -430,6 +430,51 @@ eq(P.DrawControl("InventoryWindow",doll,{x=9,y=11,w=40,h=60,s=1},context.instanc
     eq(screen,"InventoryWindow");eq(node,doll);eq(at.x,9);eq(owner,context.instance);dollPaints=dollPaints+1
   end}),true)
 eq(dollPaints,1)
+do
+  local oldImage,oldHover,oldTip,oldButton=ui.DrawImage,ui.IsItemHovered,ui.SetTooltip,ui.InvisibleButton
+  local oldPortrait,oldShown=hs.UI.character.Portrait,hs.UI.windows.ChildShown
+  local texture,tip,drew,artwork,requests,clicked={},nil,nil,0,0,false
+  local box={x=9,y=11,w=100,h=152,s=1.25}
+  local rr={PaintControl=function()end,ChromeInsets=function(n,inst,s)
+    eq(n,doll);eq(s,1.25);return{left=2,right=3,top=4,bottom=5}
+  end,DrawChildren=function(_,n,_,client)
+    eq(n,doll);eq(client.x,11);eq(client.w,95);eq(client.h,143);artwork=artwork+1
+  end}
+  ui.DrawImage=function(...)drew={...}end
+  ui.SetTooltip=function(text)tip=text end
+  ui.IsItemHovered=function()return true end
+  ui.InvisibleButton=function(key,w,h)
+    eq(key,"##source-doll");eq(w,100);eq(h,152)
+    return clicked
+  end
+  local function render()
+    drew,tip=nil,nil
+    eq(P.DrawControl("InventoryWindow",doll,box,context.instance,rr),true)
+  end
+  render();eq(drew,nil);eq(tip:find("unavailable",1,true)~=nil,true)
+  hs.UI.character.Portrait=function(w,h)
+    eq(w,95);eq(h,143);requests=requests+1
+    return texture
+  end
+  doll.fields.TooltipReference="Equip here"
+  doll.children={{type="StaticAnimation",name="ClassAnim",fields={},art={animation=""}}}
+  clicked=true;render();clicked=false
+  eq(drew[1],texture);eq(drew[2],11);eq(drew[3],15);eq(drew[4],106);eq(drew[5],158)
+  eq(drew[6],0);eq(drew[7],0);eq(drew[8],1);eq(drew[9],1);eq(tip,"Equip here")
+  local event=calls[#calls]
+  eq(event[1],"click");eq(event[2],"InventoryWindow");eq(event[3],"IW_CharacterView");eq(event[4],"left")
+  texture=nil;render();eq(drew,nil);eq(tip:find("unavailable",1,true)~=nil,true)
+  texture={};render();eq(drew[1],texture);eq(requests,3)
+  hs.UI.windows.ChildShown=function()return nil end
+  doll.children[1].art.animation="SkinPortrait"
+  render();eq(artwork,1);eq(drew,nil);eq(requests,3);eq(tip,"Equip here")
+  doll.children[1].name="Background"
+  render();eq(artwork,2);eq(drew[1],texture);eq(requests,4)
+  doll.children[1].name="Inv_Portrait";doll.children[1].fields.Visible=false
+  render();eq(drew[1],texture)
+  ui.DrawImage,ui.IsItemHovered,ui.SetTooltip,ui.InvisibleButton=oldImage,oldHover,oldTip,oldButton
+  hs.UI.character.Portrait,hs.UI.windows.ChildShown=oldPortrait,oldShown
+end
 local box={x=12,y=30,w=300,h=120,s=1}
 P.Frame();focus="/tell Friend ";input="hello";enter=true
 eq(P.DrawControl("Chat1",{name="CWChatInput",type="Editbox"},box,context.instance,{}),true)
@@ -440,6 +485,23 @@ P.DrawControl("Chat1",{name="CWChatInput",type="Editbox"},box,context.instance,{
 eq(count("submit"),1)
 P.DrawControl("Chat1",{name="CWChatOutput",type="STMLbox"},box,context.instance,{})
 eq(count("link"),1);eq(count("pushfont"),count("popfont"));eq(count("beginchild"),count("endchild"))
+do
+  local oldScroll,oldInput=ui.SetScrollY,ui.InputText
+  local scrolled,styles=nil,0
+  local layer={
+    ChatRegion=function(_,_,r)return r.x+2,r.y+2,r.w-16,r.h-4,8,23 end,
+    BeginChatInput=function()styles=styles+1;return "token",1,true end,
+    EndChatInput=function(t,v,clear)eq(t,"token");eq(v,1);eq(clear,true);styles=styles-1 end,
+  }
+  ui.SetScrollY=function(y)scrolled=y end
+  local followed=count("follow")
+  P.DrawControl("Chat1",{name="CWChatOutput",type="STMLbox"},box,context.instance,layer)
+  eq(scrolled,23);eq(count("follow"),followed)
+  ui.InputText=function()error("fixture chat failure")end
+  local ok,why=pcall(P.DrawControl,"Chat1",{name="CWChatInput",type="Editbox"},box,context.instance,layer)
+  eq(ok,false);eq(why:find("fixture chat failure",1,true)~=nil,true);eq(styles,0)
+  ui.SetScrollY,ui.InputText=oldScroll,oldInput
+end
 local R={Draw=function(screen,p,instance,content,adapter)
   eq(context.sourceManagedPanel==true,false)
   eq(adapter,P);record("sourcebody",content.x,content.y,content.w,content.h,content.s);return true
@@ -478,6 +540,109 @@ do
   P.DrawControl("Chat1",output,box,context.instance,{})
   eq(versions[1],-1);eq(versions[2],10);eq(versions[3],-1)
   hs.UI.chat.Text=original
+end
+do
+  local tab=windows[1].tabs[2]
+  local output={name="CWChatOutput",type="STMLbox",fields={Style_VScroll=true,Style_Border=true}}
+  local stml,chat=modules["lib/stml.lua"],hs.UI.chat
+  local oldDraw,oldFont,oldChild,oldScroll=stml.DrawLines,ui.PushChatFont,ui.BeginChild,ui.SetScrollY
+  local oldText,oldInfo,oldPage=chat.Text,chat.Info,chat.Page
+  local font,face,page,group=3,"First",1,true
+  local key,flags,scrolled,region,requested,scroll,managed
+  local layer={ChatRegion=function(_,node,r,c)
+    region=node
+    eq(node.fields.Style_Border,true)
+    if node.fields.Style_VScroll then c.grab=5;return r.x,r.y,r.w-14,r.h,8,requested end
+    eq(c.grab,nil)
+    return r.x,r.y,r.w,r.h,8
+  end}
+  local function draw()
+    frame=frame+1
+    P.DrawControl("Chat1",output,box,context.instance,layer)
+  end
+  chat.FontFace=function(slot)eq(slot,1);return face end
+  chat.Info=function()return font end
+  chat.Page=function()return page end
+  chat.Text=function(slot,version,names,stamps,since,groups,format)
+    eq(slot,1);eq(names,true);eq(since,true);eq(groups,format);managed=format
+    if format then eq(stamps,nil) else eq(stamps,true) end
+    return version
+  end
+  ui.WindowFlags.NoScrollbar=16
+  ui.ScrollChatTab=function(...)scroll={...};scrolled=nil end
+  ui.SetScrollY=function(y)scrolled=y end
+  ui.PushChatFont=function(index,family)eq(index,font);eq(family,face);oldFont()end
+  ui.BeginChild=function(id,w,h,border,value)
+    flags=value;eq(w,tab.scrollbar and box.w-14 or box.w)
+    return oldChild(id,w,h,border,value)
+  end
+  stml.DrawLines=function(_,_,_,k,link)
+    key=k
+    if group then link({1003,"group"});group=false end
+  end
+  local followed=count("follow")
+  tab.slot,tab.scrollbar=9,true
+  draw()
+  eq(managed,true);eq(region,output);eq(flags,8);eq(scrolled,nil)
+  eq(scroll[1],1);eq(scroll[2],9);eq(scroll[3],1);eq(scroll[4],172)
+  eq(scroll[5],false);eq(scroll[6],true)
+  -- Hidden tabs keep the authored border but no active thumb or reserved width.
+  tab.scrollbar=false;page=nil
+  draw()
+  eq(scroll[6],true);eq(flags,24);eq(region.fields.Style_VScroll,false)
+  eq(output.fields.Style_VScroll,true)
+  local hidden,stable=region,key
+  draw()
+  eq(scroll[6],false);eq(region,hidden);eq(key,stable)
+  -- These changes require a rewrap even when the glyph probe measures the same.
+  face="Second";draw();eq(key~=stable,true);stable=key
+  viewport.fontRevision=2;draw();eq(key~=stable,true);stable=key
+  font=4;draw();eq(key~=stable,true)
+  tab.slot,tab.scrollbar,requested=8,true,42
+  draw()
+  eq(scroll[2],8);eq(scroll[5],false);eq(scrolled,42)
+  eq(region,output);eq(flags,8);eq(count("follow"),followed)
+  -- Older clients retain page keys and the global timestamp preference.
+  ui.ScrollChatTab,chat.FontFace,face=nil,nil,nil
+  settings["chat.timestamps"]="1";requested=nil;page=1
+  draw()
+  eq(managed,false);eq(scrolled,172)
+  tab.scrollbar,ui.WindowFlags.NoScrollbar,viewport.fontRevision,settings["chat.timestamps"]=nil,nil,nil,nil
+  stml.DrawLines,ui.PushChatFont,ui.BeginChild,ui.SetScrollY=oldDraw,oldFont,oldChild,oldScroll
+  chat.Text,chat.Info,chat.Page=oldText,oldInfo,oldPage
+end
+do
+  -- A retained frame must not freeze the thumb at the previous child
+  -- range. These are the initial, provisional and settled HUD20 ranges.
+  local oldY,oldMax,oldRedraw,oldText=ui.GetScrollY,ui.GetScrollMaxY,ui.RedrawIn,hs.UI.chat.Text
+  local y,maximum,version,redraws=0,0,11,0
+  local paintedY,paintedMax,requested
+  local output={name="CWChatOutput",type="STMLbox"}
+  local layer={ChatRegion=function(_,_,r,c)
+    paintedY,paintedMax=c.scrollY,c.scrollMax
+    return r.x,r.y,r.w-14,r.h,8,requested
+  end}
+  ui.GetScrollY=function()return y end
+  ui.GetScrollMaxY=function()return maximum end
+  ui.RedrawIn=function(seconds)eq(seconds,0);redraws=redraws+1 end
+  hs.UI.chat.Text=function(_,known)
+    if known==version then return version end
+    return version,{"line"},true,1
+  end
+  local function draw(expected)
+    frame=frame+1
+    P.DrawControl("Chat1",output,box,context.instance,layer)
+    eq(redraws,expected)
+  end
+  draw(1)
+  y,maximum=359,359;draw(2);eq(paintedMax,0)
+  y,maximum=355,355;draw(3);eq(paintedMax,359)
+  draw(3);eq(paintedY,355);eq(paintedMax,355)
+  y=140;draw(4);draw(4);eq(paintedY,140)
+  requested=100;draw(5)
+  requested=nil;y=100;draw(5);eq(paintedY,100)
+  version=12;draw(6);draw(6)
+  ui.GetScrollY,ui.GetScrollMaxY,ui.RedrawIn,hs.UI.chat.Text=oldY,oldMax,oldRedraw,oldText
 end
 for _,call in ipairs(calls)do
   if call[1]=="chatcombo"then eq(call[3],"Combat")end
@@ -610,7 +775,11 @@ P.ContentSize=nil
 
 -- The real source solver overrides inherited defaults without overwriting a
 -- player's settings. Unknown future windows retain the inherited solver result.
-local inherited={Solve=function()return {PlayerWindow={x=900,y=600},FutureWindow={x=70,y=80}}end}
+local nativeCalls,mapX=0,nil
+local inherited={Solve=function()
+  nativeCalls=nativeCalls+1
+  return {PlayerWindow={x=900,y=600},FutureWindow={x=70,y=80},Minimap=mapX and {x=mapX,y=0}}
+end}
 hs.UI.interfaces.LoadBase=function(path)eq(path,"lib/layout.lua");return inherited end
 R.Resolve=function(screen)if screen=="PlayerWindow"then return {rect={x=17,y=23,w=200,h=100}}end end
 local layout=originalDofile(root.."/shared/layout.lua")
@@ -649,6 +818,31 @@ settings["hud.pos.PlayerWindow"]="40,0"
 positions=layout.Solve(100,20,1,twoFrames)
 eq(positions.TargetWindow.x,66);eq(positions.TargetWindow.y,0)
 eq(positions.PlayerWindow.x,40);eq(settings["hud.pos.PlayerWindow"],"40,0")
+do
+  -- Switching between targets with and without overflow rows can return to
+  -- identical geometry. The caller may already have modified the last result.
+  local before=nativeCalls
+  for i=1,4 do
+    local w=i%2==1 and 25 or 20
+    twoFrames.PlayerWindow.w=w
+    positions.TargetWindow.x=-1
+    positions=layout.Solve(100,20,1,twoFrames)
+    eq(positions.TargetWindow.x,w==25 and 14 or 66)
+    eq(positions.PlayerWindow.w,w)
+  end
+  twoFrames.Minimap={w=20,h=20}
+  mapX=66
+  eq(layout.Solve(100,20,1,twoFrames).TargetWindow.x,14)
+  mapX=14
+  eq(layout.Solve(100,20,1,twoFrames).TargetWindow.x,66)
+  mapX=nil;twoFrames.Minimap=nil
+  settings["hud.pos.PlayerWindow"]="48,0"
+  eq(layout.Solve(100,20,1,twoFrames).TargetWindow.x,22)
+  locations.TargetWindow.x=75
+  eq(layout.Solve(100,20,1,twoFrames).TargetWindow.x,75)
+  eq(layout.Solve(85,20,1,twoFrames).TargetWindow.x,22)
+  eq(nativeCalls,before+9)
+end
 -- If every candidate overlaps, use the least covered position.
 locations.TargetWindow.x=0;settings["hud.pos.PlayerWindow"]="0,0"
 positions=layout.Solve(25,20,1,twoFrames)

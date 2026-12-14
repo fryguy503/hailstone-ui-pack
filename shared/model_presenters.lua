@@ -364,7 +364,7 @@ local function state(instance,screen)
   if not value then value={};instance.modelPresenters[screen]=value end
   return value
 end
-local function prepare(screen,plan,instance,observed)
+local function prepare(screen,plan,instance,observed,R)
   if family(screen)~="ContainerWindow" then
     if not aliases[screen] and screen~="BookWindow" then return plan end
     local s=state(instance,screen)
@@ -395,7 +395,23 @@ local function prepare(screen,plan,instance,observed)
     if name=="ContainerStandardWithDone_Items" then done=node end
     if name=="ContainerCombine_Items" then combineTile=node end
   end)
-  tile=combine and combineTile or done or standard
+  -- An ordinary eight-slot backpack uses the snap-to-children tile, two
+  -- columns at its default size. StandardSize is a design-time rectangle.
+  -- Keep the Done variant when a skin has no functioning title-bar close.
+  s.compactWidth,s.minimumWidth,s.minimumHeight=nil,nil,nil
+  local fields=standard and standard.fields
+  if not combine and count==8 and template and fields and fields.SnapToChildren==true
+      and fields.HorizontalFirst~=false and R and R.ChromeInsets and R.MeasureChildren then
+    local insets=R.ChromeInsets(plan,instance,1)
+    local cell=template.rect
+    if insets.close and cell and cell.w>0 and cell.h>0 then
+      local padding=(fields.PaddingLeft or 0)+(fields.PaddingRight or 0)+2*(fields.Padding or 0)
+      s.compactWidth=cell.w*2+(fields.Spacing or 5)+padding
+      s.minimumWidth=cell.w+padding+insets.left+insets.right
+      s.minimumHeight=cell.h+insets.top+insets.bottom
+    end
+  end
+  tile=combine and combineTile or s.compactWidth and standard or done or standard
   if template and tile then
     s.tile=id(tile);tile.children={}
     for n=0,count-1 do
@@ -443,7 +459,7 @@ function M.Shown(screen,node)
   local name=id(node)
   if name=="Container_Slot" or name=="StandardSize" or name=="CombineSize" then return false end
   if name=="ContainerCombine_Icon" or name=="Container_Combine" or name=="CombineDoneButton" then return s.combine==true end
-  if name=="StandardDoneButton" then return s.combine~=true end
+  if name=="StandardDoneButton" then return s.combine~=true and s.compactWidth==nil end
   if name=="ContainerStandard_Items" or name=="ContainerStandardWithDone_Items" or name=="ContainerCombine_Items" then return name==s.tile end
   local n=suffix(name,"Container_Slot:",256);if n then return n<s.count end
 end
@@ -578,9 +594,11 @@ local function drawGraph(screen,plan,instance,box,R)
   return drawn,why
 end
 function M.ContentSize(screen,plan,instance,R)
-  plan=prepare(screen,plan,instance)
+  plan=prepare(screen,plan,instance,nil,R)
   local insets=R.ChromeInsets(plan,instance,1)
   local w,h=math.max(1,plan.rect.w-insets.left-insets.right),math.max(1,plan.rect.h-insets.top-insets.bottom)
+  local bag=family(screen)=="ContainerWindow" and state(instance,screen)
+  if bag and bag.compactWidth then w=bag.compactWidth end
   plan=fitContainer(screen,plan,instance,R,w,h)
   if R.MeasureChildren then w,h=R.MeasureChildren(screen,plan,instance,{x=0,y=0,w=w,h=h,s=1}) end
   if family(screen)~="ContainerWindow" then
@@ -588,13 +606,16 @@ function M.ContentSize(screen,plan,instance,R)
     -- slot rows are an explicit live expansion and retain their flow extent.
     w,h=math.min(w,plan.rect.w),math.min(h,plan.rect.h)
   end
-  return w,h+extensionHeight(screen)
+  return w,h+extensionHeight(screen),bag
 end
 function M.Size(screen,plan,instance,R)
   local tw,th,inset=tradeCanvas(screen,plan,instance,R)
   if tw then return math.max(plan.rect.w,tw+inset.left+inset.right),math.max(plan.rect.h,th+inset.top+inset.bottom)end
-  local w,h=M.ContentSize(screen,plan,instance,R)
+  local w,h,bag=M.ContentSize(screen,plan,instance,R)
   local insets=R.ChromeInsets(plan,instance,1)
+  if bag and bag.compactWidth and w>0 and h>0 then
+    return w+insets.left+insets.right,h+insets.top+insets.bottom,bag.minimumWidth,bag.minimumHeight
+  end
   local width,height=math.max(plan.rect.w,w+insets.left+insets.right),math.max(plan.rect.h,h+insets.top+insets.bottom)
   if family(screen)=="ContainerWindow"and ui.GetIO then
     local io=ui.GetIO();local viewport=tonumber(io.height)
@@ -674,7 +695,7 @@ function M.Draw(screen,plan,instance,box,R)
     end
   end
   if not stillCurrent(screen,scope) then return true,nil,true end
-  local prepared=prepare(screen,plan,instance,scope.container)
+  local prepared=prepare(screen,plan,instance,scope.container,R)
   local extra=extensionHeight(screen)*(box.s or 1)
   local area=scope.area
   area.x,area.y,area.w,area.h,area.s=box.x,box.y,box.w,math.max(1,box.h-extra),box.s

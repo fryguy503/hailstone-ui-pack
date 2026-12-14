@@ -512,7 +512,7 @@ end)
 
 -- Exercise the real bridge against Modern's mutable options and dialog
 -- arguments. The two callbacks deliberately expose different semantics.
-local function modernFixture(settings,privateOwner)
+local function modernFixture(settings,privateOwner,status)
   local state={privateOwner=privateOwner,paths={},instance={},reads=0,plans=0,track=0,draws=0,hits=0,nativeX=0,menus={}}
   local function nothing() end
   local UI={GetIO=function()return {uiScale=1,width=1280,height=720}end,
@@ -525,16 +525,35 @@ local function modernFixture(settings,privateOwner)
     end}
   local api={interfaces={},windows={
     Shown=function()return state.hidden~=true end,
-    Show=function()error("A custom close must go through the model")end}}
-  local hud={T={Hit=function()state.hits=state.hits+1;return state.closeHit end,
+    ChildState=function(name)if name=="InventoryManagerWnd" then return state.manager end end,
+    Show=function(name,on)
+      if name=="InventoryManagerWnd" then state.advanced=on;return end
+      error("A custom close must go through the model")
+    end}}
+  UI.SetTooltip=nothing
+  UI.BeginPopup=function(id)return id==state.openPopup end
+  UI.OpenPopup=function(id)state.openPopup=id end
+  UI.EndPopup=nothing;UI.Separator=nothing
+  UI.Text=function()state.helpLines=(state.helpLines or 0)+1 end
+  local hud={T={Hit=function(id,x,y)
+    if id=="##source-help" then state.helpX=x;state.helpY=y;return state.helpClick end
+    if id=="##source-minimize" then state.minX=x;state.minY=y;return state.minClick end
+    state.hits=state.hits+1;return state.closeHit
+  end,
     Setting=UI.GetSetting,WindowColors=function(theme)return theme.colors end},
+    SetRolled=function(name,on)state.rolledWindow=name;state.rolled=on end,
     CloseX=function()state.nativeX=state.nativeX+1 end}
   local function native(kind,screen,title,opts,body)
     state.kind,state.options=kind,opts
+    opts.rolled=opts.rollup and state.rolled
     local shown=not state.hidden
     if opts.showOverride then shown=opts.showOverride(shown,false) end
     if not shown then return end
     local w,h=opts.size(1)
+    if opts.resizable and opts.grow and not opts.onResize then
+      w,h=opts.grow(state.savedWidth or w,state.savedHeight or h,1)
+    end
+    state.width,state.height=w,h
     local managed=opts.managedSettings and kind=="Dialog" and opts.managedSettings(opts.key or screen)
     body(0,0,w,h,1,managed,managed and managed.theme.colors)
     if opts.onClose and kind=="Window" then hud.CloseX("##hudclose",0,0,12,opts.onClose) end
@@ -550,8 +569,11 @@ local function modernFixture(settings,privateOwner)
     state.plans=state.plans+1
     if screen~="Future" then return plan end
   end,TrackWindow=function()state.track=state.track+1 end,Chrome=nothing,
-    WindowChrome=function(_,_,_,_,chrome)state.closeVisible=chrome.close end,
+    WindowChrome=function(_,_,_,_,chrome)
+      state.closeVisible,state.helpVisible,state.minVisible=chrome.close,chrome.help,chrome.minimize
+    end,
     ChromeInsets=function()return {left=1,right=1,top=1,bottom=1,titleHeight=1,
+      help=state.helpBox,minimize=state.minBox,
       close={width=12,height=12,right=1,top=1}}end}
   state.renderer=R
   local source={Handles=function()return true end,CanDraw=function()return true end,
@@ -560,10 +582,68 @@ local function modernFixture(settings,privateOwner)
   local scope=env({ui=UI,hs={UI=api},dofile=function(path)
     if path=="lib/pack_context.lua" then return state end
     if path=="lib/pack_source_presenters.lua" then return source end
+    if path=="lib/pack_status_presenters.lua" and status then return status end
     error("No other presenter")
   end})
   return module("shared/hud.lua",scope),state
 end
+run("source Inventory help and roll-up share the live model and title hit geometry",function()
+  local hud,S=modernFixture({})
+  S.helpBox={width=12,height=12,right=15,top=1}
+  S.minBox={width=12,height=12,left=8,top=2}
+  local opts={size=function()return 200,80 end}
+  local function draw()hud.Dialog("InventoryWindow","Inventory",opts,function()end)end
+  S.helpClick=true;S.click="Open Advanced Inventory"
+  draw()
+  equal(S.helpVisible,true);equal(S.helpX,173);equal(S.helpY,1);equal(S.helpLines,3)
+  equal(S.advanced,nil,"hide the action if the model is absent")
+  equal(S.minVisible,true);equal(S.minX,8);equal(S.minY,2);equal(S.options.rollup,true)
+  S.helpClick=false;S.manager=true
+  draw();equal(S.advanced,true)
+  S.openPopup=nil;S.minClick=true
+  draw();equal(S.rolledWindow,"InventoryWindow");equal(S.rolled,true)
+  local before=S.draws
+  draw();equal(S.draws,before,"a rolled Inventory only paints the title")
+  equal(S.rolled,false);S.minClick=false
+  draw();equal(S.draws,before+1)
+  opts.rollup=false
+  draw();equal(S.minVisible,false)
+  hud.Dialog("Pack1","Bag",opts,function()end)
+  equal(S.helpVisible,false);equal(S.minVisible,false)
+  opts.rollup=true;opts.closable=false;S.minClick=true
+  hud.Window("Chat1","Main Chat",opts,function()end)
+  equal(S.helpVisible,false);equal(S.closeVisible,false);equal(S.minVisible,true)
+  equal(S.rolledWindow,"Chat1");equal(S.rolled,true)
+end)
+run("Extended Target growth sees the saved height and one source draw scope",function()
+  local token
+  local presenter={Handles=function()return true end,CanDraw=function()return true end,
+    Size=function(_,_,_,_,layout) token=layout;return 180,120 end,
+    Grow=function(name,_,_,_,w,h,scale,layout)
+      equal(name,"ExtendedTargetWnd");equal(scale,1);equal(layout,token)
+      equal(w,240);equal(h,155)
+      return w,944
+    end,
+    Draw=function(_,_,_,client,_,layout)
+      equal(layout,token);equal(client.s,.75)
+      return true
+    end}
+  local hud,S=modernFixture({},false,presenter)
+  S.savedWidth,S.savedHeight=240,155
+  hud.Window("ExtendedTargetWnd","Extended targets",{size=function()return 260,112 end,
+    resizable={128,64},grow=function()error("A Modern row measurement cannot size source rows")end},function()end)
+  equal(S.width,180);equal(S.height,708);check(token~=nil)
+end)
+run("Layout Profiles remains a host dialog with a skin menu escape route",function()
+  local hud,S=modernFixture({})
+  local picked
+  S.layoutMenu=function(screen)picked=screen end
+  S.popup=true
+  local opts={size=function()return 300,190 end}
+  hud.Dialog("LayoutProfilesWindow","Layout Profiles",opts,function()end)
+  equal(S.kind,"Dialog");equal(opts.menu,nil);equal(picked,"LayoutProfilesWindow")
+  equal(S.draws,0);equal(S.menus["Use Modern layout"],nil)
+end)
 run("Modern body toggles per window across reloads, menu calls and settings changes",function()
   local settings={}
   local hud,S=modernFixture(settings)

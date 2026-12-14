@@ -49,6 +49,16 @@ rectangle on both sides and name that control as the scene. A matching
 control establishes only that rectangle in the tested state. Retain both
 original captures and the crop coordinates outside the repository.
 
+For stateful controls, supply one lossless image per named state, such as
+`default/check-normal.png` and `default/check-checked.png` in each tree.
+Use the distinctness check only for controls where every listed state should
+look different. It rejects repeated RGB content even if the files were
+encoded differently.
+
+```sh
+python tools/compare_classic.py --classic /captures/classic --candidate /captures/hailstone --scenes check --states normal hovered pressed disabled checked --distinct-states
+```
+
 ## Verifying cached draws
 
 Run `tools/verify_render_matrix.py replay` with the regular `--fixture`,
@@ -60,3 +70,20 @@ triangle and icon captures, exact geometry, icon bounds and rendered pixels.
 Keep the fixture's animation clock in step with native redraw deadlines.
 The two captures come from one Hailstone installation. This check can catch
 cache regressions but cannot establish fidelity to the classic client.
+
+## Measuring performance
+
+Use an isolated install and the same native fixture, build, scene data,
+resolution and scale for the built-in Modern control and every skin. Run
+on an otherwise idle machine. Use a new output directory on each run.
+
+```sh
+python tools/verify_render_matrix.py performance --fixture /path/to/fixture --candidate /path/to/profile --builtins /path/to/ui --game /path/to/game --frames 360 --check-budget --output /results/run1
+```
+
+This enables HUD replay and requires evidence of reuse. The script saves
+individual timings to `samples.csv` and scores the median of three trials
+per HUD scene in `budget.csv`. Each skin must be within 10% of Modern's
+steady median and 20% of Modern's changing 95th percentile. Missing samples
+or a failed limit fail the run. Use `--cached-hud` alone for exploratory
+measurements. Lua timing excludes GPU and presentation work.

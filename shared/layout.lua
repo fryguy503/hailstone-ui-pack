@@ -79,6 +79,62 @@ local function place(W,H,gap,at,placed)
   end
   at.x,at.y=bestX,bestY
 end
+local function earlier(a,b)
+  if a.order~=b.order then return a.order<b.order end
+  return a.screen<b.screen
+end
+
+-- Switching targets can repeatedly alternate between two sets of extents.
+-- Only the collision search is pure. Still run Modern's solver and re-read
+-- every source and saved position, including the order of the obstacles.
+local recent,previous
+local function matches(record,W,H,s,placed,pending)
+  if not record or record.w~=W or record.h~=H or record.s~=s
+    or record.fixed~=#placed or record.total~=#placed+#pending then return false end
+  for i,at in ipairs(placed)do
+    local r=record[i]
+    if r.x~=at.x or r.y~=at.y or r.w~=at.w or r.h~=at.h then return false end
+  end
+  for i,entry in ipairs(pending)do
+    local r,at=record[record.fixed+i],entry.rect
+    if r.screen~=entry.screen or r.x~=at.x or r.y~=at.y or r.w~=at.w or r.h~=at.h then return false end
+  end
+  return true
+end
+local function remember(record,index,at,screen)
+  local r=record[index]
+  if not r then r={};record[index]=r end
+  r.x,r.y,r.w,r.h,r.screen=at.x,at.y,at.w,at.h,screen
+  return r
+end
+local function pack(W,H,s,placed,pending)
+  local record
+  if #pending>0 and #placed+#pending<=64 then
+    local found=matches(recent,W,H,s,placed,pending)
+    if not found and matches(previous,W,H,s,placed,pending)then recent,previous,found=previous,recent,true end
+    if found then
+      for i,entry in ipairs(pending)do
+        local r=recent[recent.fixed+i]
+        entry.rect.x,entry.rect.y=r.finalX,r.finalY
+      end
+      return
+    end
+    record=previous or {}
+    previous=nil
+    record.w,record.h,record.s=W,H,s
+    record.fixed,record.total=#placed,#placed+#pending
+    for i,at in ipairs(placed)do remember(record,i,at)end
+  end
+  local gap=6*s
+  for _,entry in ipairs(pending)do
+    local at=entry.rect
+    local r=record and remember(record,#placed+1,at,entry.screen)
+    place(W,H,gap,at,placed)
+    if r then r.finalX,r.finalY=at.x,at.y end
+    placed[#placed+1]=at
+  end
+  if record then previous,recent=recent,record end
+end
 base.Solve=function(W,H,s,frames)
   local result=solve(W,H,s,frames)
   local pending,placed={},{}
@@ -112,16 +168,8 @@ base.Solve=function(W,H,s,frames)
       if at then placed[#placed+1]={x=at.x,y=at.y,w=frame.w,h=frame.h} end
     end
   end
-  table.sort(pending,function(a,b)
-    if a.order~=b.order then return a.order<b.order end
-    return a.screen<b.screen
-  end)
-  local gap=6*s
-  for _,entry in ipairs(pending) do
-    local at=entry.rect
-    place(W,H,gap,at,placed)
-    placed[#placed+1]=at
-  end
+  table.sort(pending,earlier)
+  pack(W,H,s,placed,pending)
   return result
 end
 return base

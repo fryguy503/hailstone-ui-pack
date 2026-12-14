@@ -1,16 +1,147 @@
-"""The offline capture comparison accepts only identity-preserving atlas remaps."""
+"""Offline capture comparisons and cached HUD release budgets."""
+import csv
 import hashlib
+import io
+import json
+from argparse import Namespace
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 import struct
+from subprocess import CompletedProcess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from PIL import Image
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 from portable_layouts import ROOT, literal, read_lua
-from verify_render_matrix import check_replay, compare_captures, installed_page
+import verify_render_matrix as matrix
+from verify_render_matrix import check_replay, compare_captures, evaluate_budget, installed_page
+
+
+class HudBudgetTest(unittest.TestCase):
+    def setUp(self):
+        self.rows = []
+        for scene, metric in (("hud20", "lua.p50"), ("hud20-dynamic", "lua.p95")):
+            for variant, skin, values in (("modern", "default", (0.25, 0.3, 9)),
+                                          ("new", "default", (0.3, 0.36)),
+                                          ("new", "other", (0.36, 0.29, 1))):
+                for trial, value in enumerate(values, 1):
+                    self.rows.append(dict(variant=variant, skin=skin, scene=scene, trial=str(trial),
+                                          cached_hud="True", **{metric: str(value)}))
+
+    def test_median_per_variant_and_inclusive_limits(self):
+        rows = self.rows + [dict(variant="old", scene="hud20", skin="default"),
+                            dict(variant="new", scene="closed", skin="default")]
+        results = evaluate_budget(rows, ["default", "other"])
+        self.assertEqual(len(results), 4)
+        steady, changing, other_steady, other_changing = results
+        self.assertEqual((steady["modern_trials"], steady["candidate_trials"]), (3, 2))
+        self.assertEqual((steady["modern_ms"], steady["candidate_ms"]), (0.3, 0.33))
+        self.assertEqual((steady["metric"], steady["ratio"], steady["passed"]), ("lua.p50", 1.1, True))
+        self.assertTrue(changing["passed"])
+        self.assertFalse(other_steady["passed"])
+        self.assertEqual((other_changing["metric"], other_changing["ratio"], other_changing["passed"]),
+                         ("lua.p95", 1.2, True))
+        self.rows[-3]["lua.p95"] = "0.3601"
+        self.assertFalse(evaluate_budget(self.rows, ["other"])[1]["passed"])
+
+    def test_missing_control_candidate_or_duplicate_trial_rejected(self):
+        for variant in ("modern", "new"):
+            for scene in ("hud20", "hud20-dynamic"):
+                with self.subTest(variant=variant, scene=scene):
+                    rows = [r for r in self.rows if r["variant"] != variant or r["scene"] != scene]
+                    with self.assertRaisesRegex(ValueError, scene):
+                        evaluate_budget(rows, ["default"])
+        with self.assertRaisesRegex(ValueError, "missing-skin"):
+            evaluate_budget(self.rows, ["default", "missing-skin"])
+        with self.assertRaisesRegex(ValueError, "Duplicate trial"):
+            evaluate_budget(self.rows + self.rows[:1], ["default"])
+        for skins in ([], [None], [""], ["Modern"], ["default", "Default"]):
+            with self.subTest(skins=skins), self.assertRaises(ValueError):
+                evaluate_budget(self.rows, skins)
+
+    def test_one_bad_trial_cannot_hide_in_a_valid_median(self):
+        for index, metric in ((0, "lua.p50"), (-1, "lua.p95")):
+            row = self.rows[index]
+            for bad in (0, -1, "nan", float("inf"), True, None, "invalid"):
+                with self.subTest(index=index, bad=bad), self.assertRaisesRegex(ValueError, metric):
+                    row[metric] = bad
+                    evaluate_budget(self.rows, ["default", "other"])
+            del row[metric]
+            with self.assertRaisesRegex(ValueError, metric):
+                evaluate_budget(self.rows, ["default", "other"])
+            row[metric] = 1
+        self.rows[0]["cached_hud"] = False
+        with self.assertRaisesRegex(ValueError, "Uncached"):
+            evaluate_budget(self.rows, ["default"])
+
+    def test_offline_sweep_accepts_independent_samples_without_trial_ids(self):
+        for row in self.rows:
+            del row["trial"], row["cached_hud"]
+        self.assertTrue(all(r["passed"] for r in evaluate_budget(iter(self.rows), ["default"])))
+
+    def test_budget_mode_forces_replay_and_reports_every_catalog_skin(self):
+        with tempfile.TemporaryDirectory() as root:
+            root = Path(root)
+            catalog = root / "catalog.json"
+            skins = [*matrix.PRIORITY, "other"]
+            catalog.write_text(json.dumps({"skins": [{"id": skin} for skin in skins]}))
+            options = ["--catalog", str(catalog)]
+            for key in ("fixture", "candidate", "builtins", "game"):
+                options += [f"--{key}", str(root / key)]
+
+            def run(name, *flags, mode="performance"):
+                return matrix.main([mode, *options, "--output", str(root/name), *flags])
+
+            def trial(args, profile, folder, skin, scene, frames, *, replay):
+                self.assertEqual(replay, expected_replay)
+                return {"lua.p50": 1, "lua.p95": slow if skin == "other" else 1, "lua.allocB": 100}
+
+            stderr = io.StringIO()
+            with patch.object(matrix, "paint", side_effect=trial), redirect_stderr(stderr), redirect_stdout(io.StringIO()):
+                expected_replay, slow = True, 1.21
+                self.assertEqual(run("failed", "--check-budget"), 1)
+                with (root/"failed/budget.csv").open(newline="", encoding="utf-8") as file:
+                    rows = list(csv.DictReader(file))
+                self.assertEqual(len(rows), 2*len(skins))
+                self.assertEqual([(r["skin"], r["scene"]) for r in rows if r["passed"] == "False"],
+                                 [("other", "hud20-dynamic")])
+                self.assertTrue(all(r["candidate_trials"] == r["modern_trials"] == "3" for r in rows))
+                self.assertIn("FAIL other hud20-dynamic lua.p95", stderr.getvalue())
+                slow = 1.2
+                self.assertEqual(run("passed", "--check-budget", "--cached-hud"), 0)
+                slow = float("nan")
+                self.assertEqual(run("invalid", "--check-budget"), 1)
+                self.assertIn("finite positive lua.p95", stderr.getvalue())
+                self.assertEqual(run("cached", "--cached-hud"), 0)
+                self.assertFalse((root/"cached/budget.csv").exists())
+                expected_replay = None
+                self.assertEqual(run("legacy"), 0)
+                self.assertFalse((root/"legacy/budget.csv").exists())
+                with self.assertRaises(SystemExit):
+                    run("wrong-mode", "--check-budget", mode="replay")
+
+    def test_replay_evidence_required_only_for_performance_hud_scenes(self):
+        with tempfile.TemporaryDirectory() as root:
+            root = Path(root)
+            args = Namespace(mode="performance", output=root, fixture="fixture",
+                             builtins="builtins", game="game", timing_workers=1)
+
+            def fixture(command, *, env, stdout, stderr):
+                self.assertEqual(env["PACK_REPLAY"], "1")
+                stats = " ".join(key + " 1" for key in matrix.METRICS)
+                stdout.write(f"KEPT Login 10\nRESULT {stats}\nFINISH ok modern\n".encode())
+                return CompletedProcess(command, 0)
+
+            with patch.object(matrix.subprocess, "run", side_effect=fixture):
+                for scene in ("inventory", "closed", "idle"):
+                    matrix.paint(args, root, root/scene, "modern", scene, 10, replay=True)
+                for scene in ("hud20", "hud20-dynamic"):
+                    with self.assertRaisesRegex(RuntimeError, "No HUD window replay"):
+                        matrix.paint(args, root, root/scene, "modern", scene, 10, replay=True)
 
 
 class HudPageArtworkTest(unittest.TestCase):
@@ -84,6 +215,15 @@ class AtlasCaptureTest(unittest.TestCase):
 
     def compare(self):
         return compare_captures(self.reference, self.candidate, "duxaui-stock", self.old, self.new, (8, 8))
+
+    def test_replay_reports_first_shifted_vertex_and_stable_window_id(self):
+        original = (self.old/"visible-stream.txt").read_text().replace("LIST Buffs", "LIST Title###modern.Chat1")
+        (self.old/"visible-stream.txt").write_text(original)
+        (self.new/"visible-stream.txt").write_text(original.replace("V 0x0p0 0x0p0", "V 0x0p0 0x1p0", 1))
+        result = self.compare()
+        self.assertFalse(result["geometry"])
+        self.assertIn("modern.Chat1, triangle 1, vertex y differs", result["geometry_error"])
+        self.assertNotIn("Title", result["geometry_error"])
 
     def pixel(self, x, y, value):
         image = Image.new("RGB", (8, 8))

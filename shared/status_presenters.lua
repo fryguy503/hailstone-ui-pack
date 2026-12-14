@@ -7,6 +7,7 @@ local API = hs.UI
 local hitRect=rawget(ui,"HitRect")
 local windowHovered=rawget(ui,"IsWindowHovered")
 local memoFrame=rawget(ui,"MemoFrame") or ui.GetFrameCount
+local stateRevision=rawget(ui,"StateRevision")
 local appearing=rawget(ui,"IsWindowAppearing")
 local M = {context=context,BorrowsDrawRects=true}
 local families={TargetWindow=true,GroupWindow=true,BuffWindow=true,ShortDurationBuffWindow=true,
@@ -19,6 +20,7 @@ end
 local WHITE={1,1,1,1}
 local EMPTY={}
 local groupGaugeSlots,groupNames,groupRoles={},{},{}
+local groupVisibility={}
 for row=1,5 do
   groupGaugeSlots[10+row]={row,1,5}
   groupGaugeSlots[30+row]={row,2,5}
@@ -26,11 +28,19 @@ for row=1,5 do
   groupGaugeSlots[16+row]={row,4,6}
   groupNames[row]="Gauge"..row
   groupRoles[row]={"GroupRoleTank"..row,"GroupRoleAssist"..row,"GroupRolePuller"..row}
+  -- GroupGauges' optional visibility flags cover these exact native names.
+  -- GaugeN keeps its authored Visible flag and its separately queried tint.
+  for prefix,bit in pairs({Gauge=0,HPLabel=1,HPPercLabel=1,GW_AggroPctPlayer=1,
+      STAGauge=1,STALabel=1,STAPercLabel=1,ManaGauge=2,ManaLabel=2,ManaPercLabel=2,
+      PetGauge=4,GroupRoleTank=8,GroupRoleAssist=16,GroupRolePuller=32})do
+    groupVisibility[prefix..row]={row,bit}
+  end
 end
 local groupFontSamples={{font=1},{font=2},{font=3}}
 local extendedRows={}
 for row=0,19 do
-  extendedRows[row+1]={name="ETW_Gauge"..row,role="ETW_Role"..row,key="row:"..row,eq=42+row,bit=1<<row}
+  extendedRows[row+1]={name="ETW_Gauge"..row,role="ETW_Role"..row,hp="ETW_HPLabel"..row,
+    key="row:"..row,eq=42+row,bit=1<<row}
 end
 local gemIds,gemKeys={},{}
 for gem=0,11 do gemIds[gem],gemKeys[gem]="CSPW_Spell"..gem,"gem:"..gem end
@@ -162,6 +172,7 @@ local readPools={}
 for screen in pairs(families)do readPools[screen]={}end
 local unconstrained={}
 local coverageProbe
+local actionSerial=0
 local function wipe(map)
   for key in pairs(map)do map[key]=nil end
 end
@@ -169,18 +180,24 @@ local function clearReads(reads)
   wipe(reads.shown);wipe(reads.enabled);wipe(reads.buffs);wipe(reads.gauges)
   wipe(reads.buffVisible);wipe(reads.childGauges);wipe(reads.groupMembers)
   reads.resultCount,reads.occupiedLow,reads.occupiedHigh=0,nil,nil
+  reads.measuredShown,reads.measuredEmpty,reads.canonicalBuffs=nil,nil,nil
   reads.groupDragMoved=nil
   reads.extendedShown,reads.extendedDragMoved=nil,nil
-  reads.castShown=nil
+  reads.castShown,reads.castInfo=nil,nil
 end
 local function bindReads(reads)
   reads.readShown=readMethod("windows","ChildShown")
   reads.readState=readMethod("windows","ChildState")
   reads.readGauge=readMethod("character","Gauge")
   reads.readChildGauge=readMethod("windows","ChildGauge")
+  if reads.screen=="GroupWindow" then
+    local f=API.character and API.character.GroupGauges
+    reads.readGroup=type(f)=="function" and f or nil
+  end
   if buffSlots[reads.screen] then reads.readBuff=readMethod("buffs","Slot") end
 end
 local function resetReads()
+  actionSerial=actionSerial+1
   local reads=drawReads
   while reads do
     if reads.groupPainting then reads.groupGeneration=(reads.groupGeneration or 0)+1 end
@@ -202,10 +219,36 @@ local function readResult(reads)
   if n<=buffSlots.TargetWindow then reads.results[n]=result end
   return result
 end
+local function groupMember(reads,row)
+  local member=reads.groupMembers[row]
+  if member==nil then
+    local hp,mana,endurance,pet,name,petName,stock,mask=reads.readGroup(row)
+    if type(hp)=="number" and type(mana)=="number" and type(endurance)=="number" and type(pet)=="number"then
+      member=readResult(reads)
+      member[1],member[2],member[3],member[4],member[5],member[6]=hp,mana,endurance,pet,name,petName
+      member[7]=stock==true
+      member[8]=member[7] and math.type(mask)=="integer" and mask>=0 and mask<=63 and mask or nil
+    else member=false end
+    reads.groupMembers[row]=member
+  end
+  return member
+end
+local function groupShown(reads,child)
+  local slot=groupVisibility[child]
+  if not slot and reads.groupPlan and reads.groupPlan.statusGaugePieces then slot=reads.groupPlan.statusGaugePieces[child]end
+  if slot then
+    local member=groupMember(reads,slot[1])
+    if member and member[8] then
+      if slot[2]==0 then return unconstrained end
+      return member[8]&slot[2]~=0
+    end
+  end
+end
 local function childShown(screen,child)
   local probe=coverageProbe
   if probe and probe.screen==screen then
     local value=probe.values[child]
+    if value==nil and probe.canonicalBuffs then value=probe.canonicalBuffs[child] end
     if value==nil then
       value=call("windows","ChildShown",screen,child)
       probe.values[child]=value==nil and unconstrained or value
@@ -216,8 +259,11 @@ local function childShown(screen,child)
   local reads=drawReads
   if not reads or reads.screen~=screen then return call("windows","ChildShown",screen,child)end
   local value=reads.shown[child]
+  if value==nil and reads.canonicalBuffs then value=reads.canonicalBuffs[child]end
+  if value==nil and reads.measuredShown then value=reads.measuredShown[child]end
   if value==nil and reads.extendedShown then value=reads.extendedShown[child]end
   if value==nil and reads.castShown then value=reads.castShown[child]end
+  if value==nil and reads.readGroup then value=groupShown(reads,child)end
   if value==nil then
     value=reads.readShown(screen,child)
     reads.shown[child]=value==nil and unconstrained or value
@@ -244,11 +290,24 @@ local function enabled(screen,child)
   end
   return value
 end
+local buffButtonVisibility={}
 local function occupiedBuffs(screen)
   local f=API.buffs and API.buffs.Occupied
   if type(f)~="function"then return nil end
-  local low,high=f(screen,buffSlots[screen])
-  if math.type(low)=="integer" and math.type(high)=="integer" then return low,high end
+  local count=buffSlots[screen]
+  local low,high,authored,valid=f(screen,count)
+  if math.type(low)~="integer" or math.type(high)~="integer" then return nil end
+  -- An explicit opt-in covers only canonical BuffN buttons. Their visibility
+  -- is independent of occupancy. Excess song slots are hidden by the host.
+  -- Older mask providers and every alias still use ChildShown.
+  if authored~=true or math.type(valid)~="integer" or valid<0 or valid>count then return low,high end
+  local visibility=buffButtonVisibility[screen]
+  if not visibility or visibility.valid~=valid then
+    visibility={valid=valid,values={}}
+    for n=0,count-1 do visibility.values[buffIds[n]]=n<valid and unconstrained or false end
+    buffButtonVisibility[screen]=visibility
+  end
+  return low,high,visibility.values
 end
 local function occupiedSlot(low,high,slot)
   if slot<64 then return low & (1<<slot)~=0 end
@@ -256,14 +315,16 @@ local function occupiedSlot(low,high,slot)
 end
 local function readOccupied(reads,screen)
   if reads.occupiedLow==nil then
-    local low,high=occupiedBuffs(screen)
+    local low,high,canonical=occupiedBuffs(screen)
     reads.occupiedLow,reads.occupiedHigh=low or false,high
+    reads.canonicalBuffs=canonical
   end
   return reads.occupiedLow,reads.occupiedHigh
 end
 local function buffInfo(screen,child,overlays,slot)
   local reads=drawReads
   if not reads or reads.screen~=screen then return call("buffs","Slot",screen,child,overlays)end
+  if reads.measuredEmpty and reads.measuredEmpty[child] then return nil end
   local info=reads.buffs[child]
   if info==nil then
     local low,high=readOccupied(reads,screen)
@@ -292,23 +353,14 @@ local function gaugeInfo(screen,kind)
   if info then
     return table.unpack(info,1,6)
   end
-  local slot=screen=="GroupWindow" and groupGaugeSlots[kind]
-  local groupGauges=slot and API.character and API.character.GroupGauges
-  if type(groupGauges)=="function"then
-    local row=slot[1]
-    local member=reads.groupMembers[row]
-    if member==nil then
-      local hp,mana,endurance,pet,name,petName=groupGauges(row)
-      if type(hp)=="number" and type(mana)=="number" and type(endurance)=="number" and type(pet)=="number"then
-        member=readResult(reads)
-        member[1],member[2],member[3],member[4],member[5],member[6]=hp,mana,endurance,pet,name,petName
-      else member=false end
-      reads.groupMembers[row]=member
-    end
+  local slot=reads.readGroup and groupGaugeSlots[kind]
+  if slot then
+    local member=groupMember(reads,slot[1])
     if member then
       local raw,text=member[slot[2]],member[slot[3]]
       if raw==-2 then return 1,text,raw,128/255,0,0 end
-      return raw>=0 and raw/1000 or nil,text,raw
+      -- Unknown special bands still use the host's fraction and tint.
+      if raw>=-3 then return raw>=0 and math.min(1000,raw)/1000 or nil,text,raw end
     end
   end
   info=readResult(reads)
@@ -642,7 +694,20 @@ function M.GroupLayout(plan,instance,R,clientWidth,clientHeight,scale)
         w=number(sourceRect.w,at.w),h=number(sourceRect.h,at.h)})
       at=geometry(node,parent)
     end
-    if node~=prepared then nodes[#nodes+1]={node=node,at=at,depth=depth}end
+    if node~=prepared then
+      nodes[#nodes+1]={node=node,at=at,depth=depth}
+      -- Compound GW_Gauge art shares the base health slot. The stock group
+      -- model has no visibility override for its decorative fragments.
+      if node._packColorsNormalized then
+        local name=id(node)
+        local part=name:match("^GW_Gauge([1-5])_Gauge[0-4][AB]?_?X?$") or name:match("^GW_Gauge([1-5])black$")
+        if part then
+          local pieces=prepared.statusGaugePieces or {}
+          pieces[name]=groupVisibility["Gauge"..part]
+          prepared.statusGaugePieces=pieces
+        end
+      end
+    end
     local row,role,native,eq=groupRole(node)
     if row then
       node.statusGroupRow,node.statusGroupRole,node.statusNativeName=row,role,native
@@ -1084,14 +1149,19 @@ local function fixedBuffCoverage(coverage,source,keys,R,w,h)
   return nodes
 end
 
-local function liveBuffCoverage(screen,nodes,projection,covered)
+local function liveBuffCoverage(screen,nodes,projection,covered,values,canonical)
   for _,entry in ipairs(nodes)do
     local n=entry.node
     if projection[n] and not n.statusReplaced then
-      local visible=childShown(screen,entry.name)
+      local visible
+      if canonical then visible=canonical[entry.name]end
+      if visible==nil then
+        visible=childShown(screen,entry.name)
+        if values then values[entry.name]=visible==nil and unconstrained or visible end
+      elseif visible==unconstrained then visible=nil end
       if visible or visible==nil and entry.shown then
         if entry.keys then for _,key in ipairs(entry.keys)do covered[key]=true end end
-        if entry.children then liveBuffCoverage(screen,entry.children,projection,covered)end
+        if entry.children then liveBuffCoverage(screen,entry.children,projection,covered,values,canonical)end
       end
     end
   end
@@ -1101,10 +1171,11 @@ end
 -- of a sibling participating in its flow changes. Record exactly the reads
 -- the renderer actually used, including ancestors that hid whole subtrees.
 -- Reuse layout coverage when all of those inputs match, never live buff data.
-local function stableBuffCoverage(record,screen,source,instance,metadata,R,w,h,low,high,nodes)
+local function stableBuffCoverage(record,screen,source,instance,metadata,R,w,h,low,high,nodes,canonical)
   if record and record.w==w and record.h==h and record.renderer==R and record.visit==R.VisitChildren
     and record.shown==API.windows.ChildShown
-    and record.geometry==R.Geometry and record.low==low and record.high==high and #record.names>0 then
+    and record.geometry==R.Geometry and record.low==low and record.high==high
+    and record.canonicalBuffs==canonical and (canonical or #record.names>0) then
     local valid=true
     local read=readMethod("windows","ChildShown")
     for _,name in ipairs(record.names)do
@@ -1114,7 +1185,7 @@ local function stableBuffCoverage(record,screen,source,instance,metadata,R,w,h,l
     if valid then return record end
   end
   record={w=w,h=h,renderer=R,visit=R.VisitChildren,geometry=R.Geometry,shown=API.windows.ChildShown,screen=screen,low=low,high=high,
-    names={},values={},covered={}}
+    names={},values={},covered={},canonicalBuffs=canonical}
   local previous=coverageProbe
   coverageProbe=record
   local ok,why=pcall(R.VisitChildren,screen,source,instance,{x=0,y=0,w=w,h=h,s=1},function(node)
@@ -1126,13 +1197,15 @@ local function stableBuffCoverage(record,screen,source,instance,metadata,R,w,h,l
   return record
 end
 
-local function missingBuffs(screen,limit,covered,low,high)
+local function missingBuffs(screen,limit,covered,low,high,empty)
   local missingLow,missingHigh=0,0
+  if low==0 and high==0 then return 0,0 end
   local read=not low and readMethod("buffs","Slot")
   for n=0,limit-1 do
-    if not covered[buffKeys[n]] and (low and occupiedSlot(low,high,n)
-      or low==nil and read(screen,buffIds[n]))then
-      if n<64 then missingLow=missingLow | (1<<n) else missingHigh=missingHigh | (1<<(n-64)) end
+    if not covered[buffKeys[n]] then
+      if low and occupiedSlot(low,high,n) or low==nil and read(screen,buffIds[n])then
+        if n<64 then missingLow=missingLow | (1<<n) else missingHigh=missingHigh | (1<<(n-64)) end
+      elseif empty then empty[buffIds[n]]=true end
     end
   end
   return missingLow,missingHigh
@@ -1206,18 +1279,21 @@ local function extendsBounds(record)
   return right,bottom
 end
 
-local function visibleExtent(screen,entries,edge,default)
+local function visibleExtent(screen,entries,edge,default,visibility)
   -- These lists are sorted by distance past the authored edge. Poll only
   -- candidates that could extend it rather than all 20 slots on every size.
   for _,entry in ipairs(entries)do
     local slot=entry.slot
     local value
-    if slot then value=childShown(screen,slot.name) end
+    if slot then
+      if visibility then value=visibility[slot.name] end
+      if value==nil then value=childShown(screen,slot.name)end
+    end
     if value~=false then
       local visible
       if slot and entry.name==slot.name then
         visible=value==true or (entry.node.fields or EMPTY).Visible~=false
-      else visible=nodeShown(screen,entry.node) end
+      else visible=nodeShown(screen,entry.node,visibility) end
       if visible then return entry[edge] end
     end
   end
@@ -1238,11 +1314,36 @@ local function extendedActiveRows(screen,overrides)
   return active,explicit
 end
 
-local function castVisibility(screen,children,visibility)
+local function castVisibility(screen,children,visibility,measurement)
   local stamp=0
   local read=(drawReads or coverageProbe) and childShown or readMethod("windows","ChildShown")
+  -- On the stock host GemInfo and ChildShown both construct the entire
+  -- CastSpellWnd child. Fetch one record for a previously visible gem and
+  -- pass it from this window's size callback to paint. Never prefetch hidden
+  -- slots, aliases or orientation pieces. A legacy result still needs the
+  -- independent visibility query.
+  local info=measurement and measurement.gemReader
+  local records
+  if info and info~=measurement.legacyGemReader then
+    records=measurement.gemScratch or {}
+    measurement.gemScratch,measurement.castInfo=records,records
+  end
   for i,name in ipairs(children)do
-    local shown=read(screen,name)
+    local shown
+    if records and i<=12 then
+      local slot=records[name]
+      if slot then slot.valid=false end
+      if info and visibility[name]==true then
+        if not slot then slot={data={}};records[name]=slot end
+        local data=info(screen,name,slot.data)
+        if data==slot.data and type(data.shown)=="boolean"then
+          shown,slot.valid=data.shown,true
+        elseif data~=slot.data then
+          measurement.legacyGemReader,info=info,nil
+        end
+      end
+    end
+    if shown==nil then shown=read(screen,name) end
     visibility[name]=shown==nil and unconstrained or shown
     -- nil leaves the source's Visible flag in force. True can override it.
     local override=shown==nil and 0 or shown and 1 or 2
@@ -1278,10 +1379,10 @@ end
 
 -- Keep every authored node in place. Resolve live coverage every frame and
 -- reuse the drawing graph when the actual synthesized placements still match.
-local function prepare(screen,plan,instance,R)
+local function prepare(screen,plan,instance,R,measurement)
   if screen=="GroupWindow"then return M.GroupLayout(plan,instance,R)end
   local s=state(instance,screen);local frame=memoFrame()
-  if s.prepared and s.frame==frame and s.original==plan then return s.prepared,s.width,s.height end
+  if not measurement and s.prepared and s.frame==frame and s.original==plan then return s.prepared,s.width,s.height end
   s.original,s.frame=plan,frame
   local metadata=s.sourceMetadata
   if not metadata or metadata.original~=plan then
@@ -1309,7 +1410,7 @@ local function prepare(screen,plan,instance,R)
   if metadata.stableGeometry and R and R.RetainLayout then
     if screen=="CastSpellWnd"then
       if not s.castShown then s.castShown={} end
-      stamp=castVisibility(screen,metadata.castVisibility,s.castShown)
+      stamp=castVisibility(screen,metadata.castVisibility,s.castShown,measurement)
       s.castShownValid=true
     elseif metadata.fixedExtended or revision then stamp=activeRows | (explicitRows<<#extendedRows)
     elseif activeRows==0 and not metadata.extendedFlat then stamp=0 end
@@ -1326,8 +1427,20 @@ local function prepare(screen,plan,instance,R)
   width,height=snapSize(screen,plan,instance,R,width,height)
   local covered=EMPTY
   local firstRow,rowRect=first.row,nil
-  local occupiedLow,occupiedHigh
-  if buffSlots[screen]then occupiedLow,occupiedHigh=occupiedBuffs(screen)end
+  local occupiedLow,occupiedHigh,canonical
+  if buffSlots[screen]then occupiedLow,occupiedHigh,canonical=occupiedBuffs(screen)end
+  if measurement and buffSlots[screen] then
+    measurement.low,measurement.high=occupiedLow,occupiedHigh
+    measurement.canonicalBuffs=canonical
+    measurement.shown,measurement.empty=nil,nil
+    if occupiedLow==nil then
+      -- On older clients Slot is the only occupancy query. Only empty
+      -- results can be reused, as occupied slots also need live overlays.
+      measurement.empty=measurement.legacyEmpty or {}
+      measurement.legacyEmpty=measurement.empty
+      wipe(measurement.empty)
+    end
+  end
   local coverageNodes=metadata.castNodes or metadata.extendedNodes or buffCoverage(metadata.coverage,occupiedLow,occupiedHigh)
   -- Coverage only decides where to add missing live rows. When the host has
   -- no rows, draw the authored graph normally without walking it twice.
@@ -1341,11 +1454,17 @@ local function prepare(screen,plan,instance,R)
       if covered then
         for key in pairs(covered)do covered[key]=false end
       else covered={};coverage.fixedCovered=covered end
-      liveBuffCoverage(screen,fixed,coverageNodes,covered)
+      if measurement then
+        measurement.shown=measurement.fixedShown or {}
+        measurement.fixedShown=measurement.shown
+        wipe(measurement.shown)
+      end
+      liveBuffCoverage(screen,fixed,coverageNodes,covered,measurement and measurement.shown,canonical)
     elseif metadata.coverage and metadata.coverage.stable and R and R.RetainLayout and R.VisitChildren then
       local record=stableBuffCoverage(metadata.coverage.record,screen,source,instance,metadata,R,width,height,
-        occupiedLow,occupiedHigh,coverageNodes)
+        occupiedLow,occupiedHigh,coverageNodes,canonical)
       metadata.coverage.record=record
+      if measurement then measurement.shown=record.values end
       covered=record.covered
     else
       covered={}
@@ -1383,7 +1502,7 @@ local function prepare(screen,plan,instance,R)
   local missingLow,missingHigh,needsTarget,needsAggro
   local buffShape
   if limit then
-    missingLow,missingHigh=missingBuffs(screen,limit,covered,occupiedLow,occupiedHigh)
+    missingLow,missingHigh=missingBuffs(screen,limit,covered,occupiedLow,occupiedHigh,measurement and measurement.empty)
     if screen=="TargetWindow" then needsTarget,needsAggro=missingTargetGauges(covered) end
     if metadata.coverage.stable then
       local shapes=metadata.coverage.shapes
@@ -1421,7 +1540,8 @@ local function prepare(screen,plan,instance,R)
   elseif screen=="CastSpellWnd"then
     for n=0,11 do
       if not covered[gemKeys[n]]then
-        local info=call("spells","GemInfo",screen,gemIds[n])
+        local slot=measurement and measurement.castInfo and measurement.castInfo[gemIds[n]]
+        local info=slot and slot.valid and slot.data or call("spells","GemInfo",screen,gemIds[n])
         if info and info.shown~=false then replaced[gemKeys[n]]=true;append(first.gem,gemIds[n],"SpellGem",nil,"gem")end
       end
     end
@@ -1524,10 +1644,35 @@ local function prepare(screen,plan,instance,R)
   end
   return prepared,s.width,s.height
 end
-function M.Size(screen,plan,instance,R)
-  local _,w,h=prepare(screen,plan,instance,R);return w,h
+-- The HUD passes a private table from size to paint in the same registered
+-- window. Never share a host read with a different callback, even if it
+-- happens to use the same frame number (the host tracks reads per window).
+local function measuredHere(layout,screen,plan,instance,R)
+  return layout and layout.plan==plan and layout.screen==screen and layout.instance==instance
+    and layout.renderer==R and layout.frame==memoFrame() and not drawReads and not coverageProbe
+    and layout.serial==actionSerial and layout.visibleReader==API.windows.ChildShown
+    and (screen=="ExtendedTargetWnd" or screen=="CastSpellWnd" and layout.gemReader==API.spells.GemInfo
+      or buffSlots[screen] and layout.occupiedReader==API.buffs.Occupied and layout.slotReader==API.buffs.Slot)
+    and type(layout.revision)=="number" and layout.revision==stateRevision()
 end
-function M.ContentSize(screen,plan,instance,R)
+function M.Size(screen,plan,instance,R,layout)
+  local measurement
+  if layout and (screen=="ExtendedTargetWnd" or screen=="CastSpellWnd" and API.spells or buffSlots[screen] and API.buffs) and stateRevision
+    and plan._packColorsNormalized and not drawReads and not coverageProbe and API.windows then
+    if measuredHere(layout,screen,plan,instance,R)then return layout.width,layout.height end
+    layout.plan=nil
+    layout.frame,layout.revision,layout.serial=memoFrame(),stateRevision(),actionSerial
+    layout.screen,layout.instance,layout.renderer=screen,instance,R
+    layout.visibleReader=API.windows.ChildShown
+    if screen=="CastSpellWnd"then layout.gemReader,layout.castInfo=API.spells.GemInfo,nil end
+    if buffSlots[screen] then layout.occupiedReader,layout.slotReader=API.buffs.Occupied,API.buffs.Slot end
+    measurement=layout
+  end
+  local prepared,w,h=prepare(screen,plan,instance,R,measurement)
+  if measurement then layout.plan,layout.prepared,layout.width,layout.height=plan,prepared,w,h end
+  return w,h
+end
+function M.ContentSize(screen,plan,instance,R,measurement)
   local prepared,w,h=prepare(screen,plan,instance,R)
   local inset=R and R.ChromeInsets and R.ChromeInsets(plan,instance,1)or{}
   w,h=math.max(1,w-number(inset.left)-number(inset.right)),math.max(1,h-number(inset.top)-number(inset.bottom))
@@ -1538,7 +1683,9 @@ function M.ContentSize(screen,plan,instance,R)
       if flat then
         s.extendedExtent=flat
         local right,bottom=extendsBounds(flat)
-        return visibleExtent(screen,right,"right",w),visibleExtent(screen,bottom,"bottom",h)
+        local visibility
+        if s.extendedShownValid and measuredHere(measurement,screen,plan,instance,R)then visibility=s.extendedShown end
+        return visibleExtent(screen,right,"right",w,visibility),visibleExtent(screen,bottom,"bottom",h,visibility)
       end
     end
     local s=instance.statusPresenters and instance.statusPresenters[screen]
@@ -1551,6 +1698,65 @@ function M.ContentSize(screen,plan,instance,R)
     if layout and layout.plan==prepared then layout.contentW,layout.contentH=w,h end
   end
   return w,h
+end
+
+-- Modern calls grow after restoring the saved frame. Its stock row heights
+-- do not describe an XML skin. Use the same HP-label test as lib/xtarget.lua
+-- and measure the actual visible controls down to the last populated row.
+function M.Grow(screen,plan,instance,R,w,h,scale,measurement)
+  if screen~="ExtendedTargetWnd" or not ui.GetSetting or ui.GetSetting("hud.expand.ExtendedTargetWnd")~="1"then
+    return w,h
+  end
+  local prepared,width,height=prepare(screen,plan,instance,R)
+  local s=state(instance,screen)
+  local visibility
+  if s.extendedShownValid and measuredHere(measurement,screen,plan,instance,R)then visibility=s.extendedShown end
+  local active=visibility and s.extendedActiveRows or extendedActiveRows(screen)
+  local filled=0
+  for _,row in ipairs(extendedRows)do
+    if active&row.bit~=0 then
+      local present
+      if visibility then present=visibility[row.hp]end
+      if present==nil then present=childShown(screen,row.hp)end
+      if present==true then filled=filled|row.bit end
+    end
+  end
+  if filled==0 then return w,h end
+  local inset=R.ChromeInsets and R.ChromeInsets(plan,instance,1)or EMPTY
+  local chrome=number(inset.top)+number(inset.bottom)
+  width=math.max(1,width-number(inset.left)-number(inset.right))
+  height=math.max(1,height-chrome)
+  local bottom=h-chrome
+  local flat=s.sourceMetadata.extendedFlat and R.Geometry and extendedGeometry(s.extendedExtent,prepared,R,width,height)
+  if flat then
+    s.extendedExtent=flat
+    if not flat.expand then
+      local expand={}
+      for _,entry in ipairs(flat.entries)do
+        local at=entry.at
+        local index=rowFor(screen,entry.node)
+        local row=entry.slot or index and extendedRows[index+1]
+        if row and at.w>0 and at.h>0 and at.x<width and at.x+at.w>0 then
+          expand[#expand+1]={bottom=at.y+at.h,bit=row.bit,node=entry.node}
+        end
+      end
+      table.sort(expand,function(a,b)return a.bottom>b.bottom end)
+      flat.expand=expand
+    end
+    for _,entry in ipairs(flat.expand)do
+      if entry.bottom<=bottom then break end
+      if filled&entry.bit~=0 and not entry.node.statusReplaced and nodeShown(screen,entry.node,visibility)then
+        bottom=entry.bottom;break
+      end
+    end
+  elseif R.VisitChildren then
+    R.VisitChildren(screen,prepared,instance,{x=0,y=0,w=width,h=height,s=1},function(node,at)
+      local index=rowFor(screen,node)
+      if index and filled&(1<<index)~=0 then bottom=math.max(bottom,at.y+at.h)end
+    end,{clip={x=0,y=0,w=width,h=math.huge,s=1}})
+  end
+  local cap=number(ui.GetIO().height,math.huge)/math.max(.01,scale or 1)
+  return w,math.max(h,math.min(bottom+chrome,cap))
 end
 
 local buffLimitTint={1,.8,.25,1}
@@ -1643,7 +1849,15 @@ local function paintStatusGauge(screen,node,box,instance,R,options,extendedKind)
     return R.PaintControl(screen,node,box,instance,options)
   end
   local fraction,text,r,g,b,raw
-  if extendedKind then fraction,text,raw,r,g,b=gaugeInfo(screen,extendedKind)
+  local stockKind=extendedKind
+  if reads.readGroup then
+    local kind=tonumber(node.gaugeEqType or node.eqType)
+    local slot=groupGaugeSlots[kind]
+    local member=slot and groupMember(reads,slot[1])
+    -- Only the stock model explicitly promises no per-child gauge override.
+    if member and member[7] then stockKind=kind end
+  end
+  if stockKind then fraction,text,raw,r,g,b=gaugeInfo(screen,stockKind)
   else
     local child=id(node)
     local values=reads.childGauges[child]
@@ -1816,7 +2030,10 @@ local function drawGem(screen,node,box,instance,R,index)
   w,h=(w>0 and w or 24)*scale,(h>0 and h or 24)*scale
   local fit=math.max(0,math.min(1,(box.w-ox)/w,(box.h-oy)/h))
   icon.x,icon.y,icon.w,icon.h,icon.s=box.x+ox,box.y+oy,w*fit,h*fit,scale
-  local info=call("spells","GemInfo",screen,child,rec.info,icon.y,icon.y+icon.h)or EMPTY
+  local reads=drawReads and drawReads.screen==screen and drawReads
+  local slot=reads and reads.castInfo and reads.castInfo[child]
+  local cached=slot and slot.valid and slot.data
+  local info=cached or call("spells","GemInfo",screen,child,rec.info,icon.y,icon.y+icon.h)or EMPTY
   if info.shown==false then return true end
   R.Animation(instance,t.Holder,box)
   local tint=rec.backgroundTint
@@ -1826,11 +2043,10 @@ local function drawGem(screen,node,box,instance,R,index)
   local fitHeight=fitSpellCell(icon,info.u0,info.v0,info.u1,info.v1)
   if icon.w>0 and icon.h>0 then texture(R,instance,info.tex,icon,info.u0,info.v0,info.u1,info.v1,rec.iconTint)end
   local top,r,g,b,a=info.top,info.coolR,info.coolG,info.coolB,info.coolA
-  if info~=rec.info or info.overlay~=nil and (top==nil or fitHeight)then
+  if not cached and info~=rec.info or info.overlay~=nil and (top==nil or fitHeight)then
     top,r,g,b,a=call("spells","GemOverlay",screen,child,icon.y,icon.y+icon.h)
   end
   if icon.w>0 and top and top<icon.y+icon.h then ui.DrawRectFilled(icon.x,math.max(icon.y,top),icon.x+icon.w,icon.y+icon.h,r or 0,g or 0,b or 0,a or .65)end
-  local reads=drawReads and drawReads.screen==screen and drawReads
   if reads and reads.castInteractive==false then return true end
   -- The native spell-gem model uses the same usable-gem state for both.
   local on
@@ -1952,11 +2168,14 @@ function M.UpdateFlowVisibility(screen,children,shown)
   end
   if not group then return false end
   local names,authored,values=group.names,group.authored,reads.shown
+  local measured,canonical=reads.measuredShown,reads.canonicalBuffs
   local changed=false
   for i,name in ipairs(names)do
     local visible=false
     if name then
       local value=values[name]
+      if value==nil and canonical then value=canonical[name] end
+      if value==nil and measured then value=measured[name] end
       if value==nil then
         value=getShown(screen,name)
         if value==nil then value=unconstrained end
@@ -2168,7 +2387,7 @@ local function paintPrepared(screen,plan,instance,client,R)
   s.buffHeld=reads.buffActive
   return drawn,why
 end
-local function drawPrepared(screen,plan,instance,client,R)
+local function drawPrepared(screen,plan,instance,client,R,measurement)
   local readPool=readPools[screen]
   local index=#readPool
   local reads=readPool[index]
@@ -2178,6 +2397,11 @@ local function drawPrepared(screen,plan,instance,client,R)
     buffPaint={skipDecal=true,caption="",tint={1,1,1,1}},buffIconBox={},buffOverlayBox={},buffCounterTint={1,1,1,1}}end
   reads.screen,reads.previous=screen,drawReads
   bindReads(reads)
+  if measurement and buffSlots[screen] then
+    reads.measuredShown,reads.measuredEmpty=measurement.shown,measurement.empty
+    reads.canonicalBuffs=measurement.canonicalBuffs
+    reads.occupiedLow,reads.occupiedHigh=measurement.low or false,measurement.high
+  end
   if screen=="ExtendedTargetWnd"then
     local s=state(instance,screen)
     reads.extendedState=s
@@ -2188,6 +2412,7 @@ local function drawPrepared(screen,plan,instance,client,R)
     local s=state(instance,screen)
     reads.castState,reads.castFrame=s,s.drawFrame
     reads.castShown=s.castShownValid and s.castShown or nil
+    reads.castInfo=measurement and measurement.castInfo
     reads.castInteractive=not plan._packColorsNormalized or not windowHovered or s.castHeld
       or modern_spell_drag~=nil and modern_spell_drag_frame==s.drawFrame or windowHovered()
   elseif screen=="GroupWindow" then
@@ -2214,11 +2439,12 @@ local function drawPrepared(screen,plan,instance,client,R)
   reads.screen,reads.previous,reads.buffLayout,reads.buffNames,reads.buffInteractive=nil,nil,nil,nil,nil
   clearReads(reads)
   reads.readShown,reads.readState,reads.readGauge,reads.readChildGauge,reads.readBuff=nil,nil,nil,nil,nil
+  reads.readGroup=nil
   if #readPool<4 then readPool[#readPool+1]=reads end
   if not ok then error(drawn,0)end
   return drawn,why
 end
-function M.Draw(screen,plan,instance,client,R)
+function M.Draw(screen,plan,instance,client,R,layout)
   local ok,why=M.CanDraw(screen,plan,instance);if not ok then return false,why end
   local s=state(instance,screen);local frame=memoFrame()
   -- ImGui keeps the window active across a replay. A gap in Lua calls alone
@@ -2227,7 +2453,7 @@ function M.Draw(screen,plan,instance,client,R)
     s.buffMenu=nil;s.controls={};s.extendedActive,s.buffHeld,s.castHeld,s.groupHeld=nil,nil,nil,nil
   end
   s.drawFrame=frame
-  local prepared
+  local prepared,measurement
   if screen=="GroupWindow"then
     local scale=client.s or 1
     prepared=M.GroupLayout(plan,instance,R,client.w/scale,client.h/scale,scale)
@@ -2244,8 +2470,16 @@ function M.Draw(screen,plan,instance,client,R)
       if not success then error(drawn,0)end
       return drawn,reason
     end
-  else prepared=prepare(screen,plan,instance,R)end
-  local drawn,reason=drawPrepared(screen,prepared,instance,client,R)
+  else
+    if layout and (screen=="ExtendedTargetWnd" or screen=="CastSpellWnd" or buffSlots[screen]) and layout.plan then
+      if measuredHere(layout,screen,plan,instance,R)then
+        measurement,prepared=layout,layout.prepared
+      else s.frame=nil end
+      layout.plan=nil
+    end
+    if not prepared then prepared=prepare(screen,plan,instance,R)end
+  end
+  local drawn,reason=drawPrepared(screen,prepared,instance,client,R,measurement)
   if not drawn then return false,reason end
   if screen=="BuffWindow"or screen=="ShortDurationBuffWindow"or screen=="TargetWindow"then buffMenu(screen,instance)
   elseif screen=="CastSpellWnd"then spellSets(screen)end
@@ -2279,7 +2513,8 @@ do
   local function visibility(reads,name)
     local value=reads.shown[name]
     if value==nil then
-      value=reads.readShown("GroupWindow",name)
+      if reads.readGroup then value=groupShown(reads,name)end
+      if value==nil then value=reads.readShown("GroupWindow",name)end
       if value==nil then value=unconstrained end
       reads.shown[name]=value
     end

@@ -222,7 +222,9 @@ do
   end
   hs.UI.interfaces={LoadBase=function(path)return original(root.."/layouts/default/"..path:sub(13))end}
   local actual=original(root.."/shared/renderer.lua")
-  actual.ChromeInsets=function()return {left=2,right=2,top=18,bottom=2}end
+  local sourceInsets=actual.ChromeInsets
+  local function syntheticInsets()return {left=2,right=2,top=18,bottom=2}end
+  actual.ChromeInsets=syntheticInsets
   local save={io=ui.GetIO,begin=ui.BeginChild,finish=ui.EndChild,pos=ui.SetCursorScreenPos,get=ui.GetCursorScreenPos,
     avail=ui.GetContentRegionAvail,dummy=ui.Dummy,flags=ui.WindowFlags,style=ui.StyleVar}
   ui.GetIO=function()return {width=1280,height=720,uiScale=1}end
@@ -242,6 +244,39 @@ do
     end
     slotPrototype(source);check(slotHeight and slotHeight>0)
     currentContext.instance=live
+    bagCount,combine=8,false
+    actual.ChromeInsets=sourceInsets
+    local inset=sourceInsets(source,live,1)
+    local cw,ch,minW,minH=M.Size("Pack1",source,live,actual)
+    local small=live.modelPresenters.Pack1
+    if inset.close then
+      eq(small.tile,"ContainerStandard_Items")
+      eq(M.Shown("Pack1",node("Button","StandardDoneButton")),false)
+      local gap=small.tileNode.fields.Spacing
+      local rowGap=small.tileNode.fields.SecondarySpacing
+      eq(cw,inset.left+inset.right+2*slotHeight+gap)
+      eq(ch,inset.top+inset.bottom+4*slotHeight+3*rowGap)
+      eq(minW,inset.left+inset.right+slotHeight)
+      eq(minH,inset.top+inset.bottom+slotHeight)
+      if name=="default" then eq(cw,92);eq(ch,188) end
+      local cells=0
+      actual.VisitChildren("Pack1",small.plan,live,{x=0,y=0,w=cw-inset.left-inset.right,
+        h=ch-inset.top-inset.bottom,s=1},function(n,at,visible)
+        if (n.name or ""):match("^Container_Slot:%d+$") then
+          eq(at.x,(cells%2)*(slotHeight+gap));eq(at.y,(cells//2)*(slotHeight+rowGap))
+          eq(at.w,visible.w);eq(at.h,visible.h);cells=cells+1
+        end
+      end)
+      eq(cells,8)
+    else
+      eq(small.tile,"ContainerStandardWithDone_Items")
+      eq(M.Shown("Pack1",node("Button","StandardDoneButton")),true)
+      eq(minW,nil)
+    end
+    combine=true
+    M.Size("Pack1",source,live,actual)
+    eq(small.compactWidth,nil);eq(small.tile,"ContainerCombine_Items")
+    actual.ChromeInsets=syntheticInsets
     for _,count in ipairs({10,80,200})do
       bagCount=count;combine=false
       local outerW,outerH=M.Size("Bag1",source,live,actual)

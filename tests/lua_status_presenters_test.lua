@@ -555,6 +555,63 @@ do
   windows.ChildShown=rawShown
 end
 
+-- A stock record includes the same visibility used for layout. Share it
+-- only for a matching window measurement, retaining pixel-rounded recasts.
+do
+  reset()
+  local original,oldRevision,revision=M,ui.StateRevision,0
+  local oldInfo,oldOverlay,oldShown=spells.GemInfo,spells.GemOverlay,windows.ChildShown
+  ui.StateRevision=function()return revision end
+  M=dofile("shared/status_presenters.lua")
+  local p,inst,layout=plan(),instance(),{}
+  local gem=node("SpellGem","CSPW_Spell0")
+  local book=node("Button","CSPW_SpellBookV")
+  p._packColorsNormalized=true;gem._packColorsNormalized=true
+  p.children={gem,book}
+  local screen,at="CastSpellWnd",{x=10,y=20,w=100,h=50,s=1}
+  local mock={};for k,v in pairs(R)do mock[k]=v end
+  function mock.RetainLayout()end
+  function mock.VisitChildren(_,_,_,_,visit)visit(gem);visit(book)end
+  local shown,reads,overlays,tex=0,0,0,21
+  for n=0,11 do S.shown["CSPW_Spell"..n]=n==0 end
+  windows.ChildShown=function(s,name)
+    if name==gem.name then shown=shown+1 end
+    return oldShown(s,name)
+  end
+  spells.GemInfo=function(s,name,into,y0,y1)
+    if name~=gem.name then return {shown=false}end
+    reads=reads+1
+    into.shown,into.tex=S.shown[name],tex
+    into.overlay,into.top=S.recast,y0 and S.recast and y0+8
+    return into
+  end
+  spells.GemOverlay=function(s,name,y0,y1)
+    equal(name,gem.name);equal(y0,20);equal(y1,44)
+    overlays=overlays+1;return y0+8,0,0,0,.6
+  end
+  local function size()
+    S.frame=S.frame+1;S.images={};shown,reads=0,0
+    M.Size(screen,p,inst,mock,layout)
+  end
+  local function draw()check(M.Draw(screen,p,inst,at,mock,layout))end
+  S.windowHovered=false;S.hover=false
+  size();draw();equal(shown,1);equal(reads,1)
+  tex=24;size();M.Size(screen,p,inst,mock,layout);draw()
+  equal(shown,0);equal(reads,1);equal(S.images[1][1],24);equal(overlays,0)
+  S.recast=.5;size();draw()
+  equal(shown,0);equal(reads,1);equal(overlays,1);equal(events("fill")[1][3],28)
+  S.recast=nil;size();tex=31;revision=revision+1;draw()
+  equal(S.images[1][1],31,"changed UI revision discards the measured record")
+  size();tex=32;M.Click();draw()
+  equal(S.images[1][1],32,"an action can change the spell after layout")
+  size();tex=33;S.frame=S.frame+1;draw();equal(S.images[1][1],33)
+  size();spells.GemInfo=oldInfo;S.gems[gem.name]={shown=true,tex=34};draw()
+  equal(S.images[1][1],34,"replacing the reader invalidates the measured record")
+  size();draw();equal(shown,1,"legacy results use ChildShown")
+  windows.ChildShown,spells.GemInfo,spells.GemOverlay,ui.StateRevision=oldShown,oldInfo,oldOverlay,oldRevision
+  M=original;rawset(_G,"hailstone_skin_status_presenters",M)
+end
+
 -- Passive packed gem frames still draw live artwork. A right press stays in
 -- the interaction path until its hold/release completes outside that frame.
 do
@@ -1264,6 +1321,68 @@ do
   equal(retained,1);M.GroupLayout(p,inst,groupRenderer,100,50,1);equal(retained,1)
   hs.UI.character.GroupGauges=nil;windows.ChildGauge=nil
 end
+-- The stock row snapshot may supply native visibility and exclude gauge
+-- overrides. Keep the older behavior for hooks, aliases and unknown masks.
+do
+  reset()
+  local p,inst=plan(),instance()
+  p._packColorsNormalized=true;S.windowHovered=false
+  local health=node("Gauge","Gauge1",0,0,60,10,11)
+  health.fields.Visible=false
+  local role=node("Button","GroupRoleAssist1")
+  local alias=node("Label","OtherLabel")
+  local fragment=node("Gauge","GW_Gauge1_Gauge2A_X",0,0,60,10,11)
+  fragment._packColorsNormalized=true
+  p.children={health,role,alias,fragment}
+  local oldShown,oldGauge=windows.ChildShown,windows.ChildGauge
+  local visibleReads,gaugeReads,rows=0,0,0
+  windows.ChildShown=function(_,child)
+    visibleReads=visibleReads+1
+    return child~="OtherLabel"
+  end
+  windows.ChildGauge=function()
+    gaugeReads=gaugeReads+1
+    return .4,"Hooked"
+  end
+  local stock,mask=true,1|4|16
+  hs.UI.character.GroupGauges=function(row)
+    equal(row,1);rows=rows+1
+    return 500,100,200,320,"Member","Pet",stock,mask
+  end
+  local rr={}
+  for k,v in pairs(GR)do rr[k]=v end
+  local value
+  rr.PaintGauge=function(_,_,_,_,view)value=view.fraction end
+  rr.Draw=function(screen,prepared,owner,client)
+    local reads=M.PassiveGroupReads(screen,prepared)
+    check(reads)
+    local function visible(name)
+      return M.GroupSlotShown(reads,{name=name,authored=true})
+    end
+    check(visible("HPLabel1"));check(visible("STALabel1"));check(visible("GW_AggroPctPlayer1"))
+    check(visible("PetGauge1"));check(visible("GroupRoleAssist1"))
+    check(not visible("ManaGauge1"));check(not visible("ManaPercLabel1"))
+    check(not visible("GroupRoleTank1"));check(not visible("GroupRolePuller1"))
+    check(visible("GW_Gauge1_Gauge2A_X"))
+    check(not M.Shown(screen,health),"the gauge still respects authored visibility")
+    check(M.Shown(screen,role));equal(visibleReads,0)
+    check(not M.Shown(screen,alias));equal(visibleReads,1)
+    M.DrawControl(screen,health,client,owner,rr)
+    equal(value,.5);equal(rows,1);equal(gaugeReads,0)
+    mask=0;M.Click()
+    check(not M.Shown(screen,role));check(not visible("PetGauge1"));equal(rows,2)
+    mask=64;M.Click()
+    check(visible("PetGauge1"));equal(visibleReads,2)
+    stock=false;mask=0;M.Click()
+    check(visible("ManaGauge1"));equal(visibleReads,3)
+    check(visible("GW_Gauge1_Gauge2A_X"));equal(visibleReads,4)
+    M.DrawControl(screen,health,client,owner,rr)
+    equal(value,.4);equal(gaugeReads,1)
+    return true
+  end
+  check(M.Draw("GroupWindow",p,inst,{x=0,y=0,w=100,h=50,s=1},rr))
+  hs.UI.character.GroupGauges=nil;windows.ChildShown,windows.ChildGauge=oldShown,oldGauge
+end
 do
   reset();local p=plan();p._packColorsNormalized=true
   p.children={node("Gauge","Gauge1",0,0,60,10,11)}
@@ -1604,6 +1723,186 @@ do
   M.Draw("BuffWindow",p,inst,box,rr)
   equal(S.drawn,p);equal(count,2)
   check(not M.CullClipped("BuffWindow",buff))
+end
+-- A packed window's size and paint run in the same HUD callback. Share
+-- visibility and empty slots only for that callback and that host revision.
+do
+  reset()
+  local revision,queries,masks,slots=0,0,0,0
+  local oldRevision,original=ui.StateRevision,M
+  local oldShown,oldSlot=windows.ChildShown,hs.UI.buffs.Slot
+  ui.StateRevision=function()return revision end
+  M=dofile("shared/status_presenters.lua")
+  local p,inst,layout=plan(),instance(),{}
+  local tile=node("TileLayoutBox","Effects")
+  p.children={tile};p._packColorsNormalized=true
+  for n=0,7 do
+    local cell=node("Button","Buff"..n)
+    cell._packColorsNormalized=true
+    tile.children[n+1]=cell
+  end
+  tile.children[1].fields.Visible=false
+  tile.children[2].fields.Visible=false
+  S.shown.Buff1=true;S.shown.Buff2=false
+  local mask=1<<1
+  windows.ChildShown=function(_,name)queries=queries+1;return S.shown[name]end
+  hs.UI.buffs.Occupied=function()masks=masks+1;return mask,0 end
+  hs.UI.buffs.Slot=function(screen,child,overlays,...)
+    slots=slots+1
+    if child=="Buff1" then return 42,5000,"Current effect",true end
+  end
+  local rr,vector={RetainLayout=function()end},{}
+  rr.VisitChildren=function(screen,_,_,_,visit)
+    for _,child in ipairs(tile.children)do if M.Shown(screen,child)then visit(child)end end
+  end
+  local checks
+  rr.Draw=function(screen,_,_,_,_,skip)
+    check(M.UpdateFlowVisibility(screen,tile.children,vector))
+    checks(screen,skip)
+    return true
+  end
+  local function measure()M.Size("BuffWindow",p,inst,rr,layout)end
+  local function render()check(M.Draw("BuffWindow",p,inst,box,rr,layout))end
+  measure();measure()
+  equal(queries,8);equal(masks,1)
+  checks=function(screen,skip)
+    equal(queries,8);equal(vector[1],false);equal(vector[2],true);equal(vector[3],false)
+    check(not skip(screen,tile.children[2]));equal(masks,1)
+    S.shown.Buff0=true;mask=1;M.Click()
+    check(M.Shown(screen,tile.children[1]))
+    check(skip(screen,tile.children[2]));equal(queries,9);equal(masks,2)
+  end
+  render()
+  equal(layout.plan,nil)
+  checks=function(screen,skip)
+    equal(vector[1],true);check(not skip(screen,tile.children[1]))
+  end
+  render()
+  equal(queries,17,"a second paint needs its own reads")
+  S.frame=2;measure()
+  revision=revision+1;S.shown.Buff0=nil;mask=0
+  checks=function(screen,skip)
+    equal(vector[1],false);check(skip(screen,tile.children[1]))
+  end
+  render()
+  S.frame=3;mask=1;measure()
+  windows.ChildShown=function(_,child)if child=="Buff0"then return true end end
+  checks=function(screen,skip)
+    equal(vector[1],true,"a new host reader replaces the one used by size")
+    check(not skip(screen,tile.children[1]))
+  end
+  render()
+  S.frame=4;hs.UI.buffs.Occupied=nil
+  rr.VisitChildren=function()end
+  measure()
+  local legacy=slots
+  checks=function(screen,skip)
+    check(skip(screen,tile.children[4]));equal(slots,legacy,"an empty legacy slot was already measured")
+    check(not skip(screen,tile.children[2]));equal(slots,legacy+1,"occupied slots still request overlays")
+    M.Click();check(skip(screen,tile.children[4]));equal(slots,legacy+2)
+  end
+  render()
+  windows.ChildShown,hs.UI.buffs.Slot,ui.StateRevision=oldShown,oldSlot,oldRevision
+  M,hailstone_skin_status_presenters=original,original
+end
+-- New hosts opt in to XML visibility for canonical buff buttons only. Song
+-- slots past the native limit disappear, and aliases keep their own answer.
+do
+  reset()
+  local original,oldShown,oldRevision=M,windows.ChildShown,ui.StateRevision
+  ui.StateRevision=function()return 1 end
+  M=dofile("shared/status_presenters.lua")
+  local inst,layout,p=instance(),{},plan()
+  local tile=node("TileLayoutBox","SongTile")
+  p.children={tile};p._packColorsNormalized=true
+  for i,name in ipairs({"Buff0","Buff1","Buff2","Buff3","Buff19","Buff20","Buff29","SongAlias"})do
+    local cell=node("Button",name)
+    cell._packColorsNormalized=true
+    tile.children[i]=cell
+  end
+  tile.children[1].fields.Visible=false
+  local valid,optIn=20,true
+  hs.UI.buffs.Occupied=function(screen,count)
+    equal(screen,"ShortDurationBuffWindow");equal(count,30)
+    return 1<<19,0,optIn,valid
+  end
+  local polls={}
+  windows.ChildShown=function(_,id)
+    polls[id]=(polls[id]or 0)+1
+    return id~="SongAlias"
+  end
+  local rr={RetainLayout=function()end}
+  rr.VisitChildren=function(screen,_,_,_,visit)
+    for _,c in ipairs(tile.children)do if M.Shown(screen,c)then visit(c)end end
+  end
+  local vector={}
+  rr.Draw=function(screen)
+    check(M.UpdateFlowVisibility(screen,tile.children,vector))
+    for i,c in ipairs(tile.children)do equal(vector[i],M.Shown(screen,c))end
+    return true
+  end
+  local function render()
+    S.frame=S.frame+1
+    M.Size("ShortDurationBuffWindow",p,inst,rr,layout)
+    check(M.Draw("ShortDurationBuffWindow",p,inst,box,rr,layout))
+    equal(vector[5],true);equal(vector[8],false)
+  end
+  render();render()
+  equal(vector[1],false);equal(vector[6],false);equal(vector[7],false)
+  equal(polls.SongAlias,2);equal(polls.Buff0,nil);equal(polls.Buff20,nil)
+  valid=30;render();equal(vector[6],true);equal(vector[7],true)
+  optIn=false;valid=20;render();equal(vector[1],true);equal(vector[6],true)
+  equal(polls.Buff0,1);equal(polls.Buff20,1)
+  optIn=true;valid=31;render();equal(polls.Buff20,2,"invalid metadata falls back to native visibility")
+  windows.ChildShown,hs.UI.buffs.Occupied,ui.StateRevision=oldShown,nil,oldRevision
+  M,hailstone_skin_status_presenters=original,original
+end
+
+-- Auto expand uses a filled slot, the visible resource strips and the
+-- skin's chrome. Empty slots retain their reachable scroll positions.
+do
+  reset()
+  local original,oldShown,oldRevision,oldSetting=M,windows.ChildShown,ui.StateRevision,ui.GetSetting
+  local enabled,revision=false,1
+  ui.StateRevision=function()return revision end
+  ui.GetSetting=function(key)equal(key,"hud.expand.ExtendedTargetWnd");return enabled and "1"or "0"end
+  M=dofile("shared/status_presenters.lua")
+  local inst,layout,p=instance(),{},plan()
+  p._packColorsNormalized=true;p.fields.Style_VScroll=true
+  local active,filled,resource=5,4,true
+  local reads=0
+  windows.ChildShown=function(_,child)
+    local index=tonumber(child:match("(%d+)$"))
+    if child:find("^ETW_Gauge")then reads=reads+1;return index<active end
+    if child:find("^ETW_HPLabel")then return index==filled end
+    if child:find("^ETW_ManaGauge")then return resource and index<active end
+  end
+  for row=0,19 do
+    p.children[#p.children+1]=node("Gauge","ETW_Gauge"..row,2,row*20,80,14,42+row)
+    p.children[#p.children+1]=node("Gauge","ETW_ManaGauge"..row,2,row*20+14,80,5,62+row)
+  end
+  local rr={RetainLayout=function()end,Geometry=function(n)return n.rect end,
+    ChromeInsets=function()return{top=4,bottom=3}end,
+    MeasureChildren=function()error("flat row extents should remain retained")end}
+  local function size(base,scale)
+    S.frame=S.frame+1
+    M.Size("ExtendedTargetWnd",p,inst,rr,layout)
+    return M.Grow("ExtendedTargetWnd",p,inst,rr,95,base,scale or 1,layout)
+  end
+  local w,h=size(40);equal(w,95);equal(h,40)
+  local _,extent=M.ContentSize("ExtendedTargetWnd",p,inst,rr,layout)
+  equal(extent,99);equal(reads,20,"one canonical read per row for sizing and scroll bounds")
+  enabled=true;w,h=size(40);equal(w,95);equal(h,106);equal(reads,40)
+  resource=false;_,h=size(40);equal(h,101)
+  filled=1;_,h=size(40);equal(h,41,"the frame shrinks as rows empty")
+  filled=8;_,h=size(40);equal(h,40,"a slot hidden by the server cannot extend the window")
+  active=10;_,h=size(200);equal(h,200,"the saved height is the floor")
+  S.io.height=200;_,h=size(40,2);equal(h,100,"larger UI scales respect the viewport")
+  active=1;revision=revision+1
+  _,extent=M.ContentSize("ExtendedTargetWnd",p,inst,rr,layout)
+  equal(extent,43,"a changed host revision cannot reuse the earlier row mask")
+  windows.ChildShown,ui.StateRevision,ui.GetSetting=oldShown,oldRevision,oldSetting
+  M,hailstone_skin_status_presenters=original,original
 end
 -- Overlapping artwork in one ETW row can all detect the same right click.
 -- Share the context action by row without swallowing the next press.

@@ -1258,12 +1258,16 @@ function P.Size(screen,plan,instance,R,layout)
   end
   return w,h+extrasHeight(absent,template,clientWidth)+tabsHeight(screen)+transferHeight(screen)+(panel and panel.height or 0)
 end
+local chatGroupLink=1003
 local function chat(screen)
   local value=chats[screen]
   if not value then
     local index=tonumber(screen:match("^Chat(%d+)$"))
     value={slot=index,input="",links={},version=-1,lines={},follow=true,tabButtons={}}
-    value.onLink=function(link) call("chat","Link",index,link[1],link[2]) end
+    value.onLink=function(link)
+      if link[1]==chatGroupLink then value.groupClickFrame=memoFrame() end
+      call("chat","Link",index,link[1],link[2])
+    end
     value.inputOpts={history=function(older)
       local text=call("chat","History",index,older)
       if text~=nil then value.links={};return lib("chatlinks").Collapse(value.links,text,0) end
@@ -1277,38 +1281,90 @@ local function chat(screen)
   return value
 end
 local chatTextColor={1,1,1,1}
-local function chatOutput(screen,node,box)
+-- The border and scrollbar belong to the same XML template. Hide only the
+-- rail and its hit targets, without changing the plan shared by all tabs.
+local function withoutChatRail(c,node)
+  if c.railNode~=node or c.railFields~=node.fields then
+    local fields=setmetatable({Style_VScroll=false},{__index=node.fields or EMPTY})
+    c.withoutRail=setmetatable({fields=fields},{__index=node})
+    c.railNode,c.railFields=node,node.fields
+  end
+  return c.withoutRail
+end
+local function chatOutput(screen,node,box,instance,R)
   local c,stml=chat(screen),lib("stml")
   local window=listed[screen]
+  local selected=window and (window.tabs or EMPTY)[window.tab]
+  local scrollTab=selected and selected.slot and rawget(ui,"ScrollChatTab")
+  local managed=type(scrollTab)=="function"
   if window then
     -- The selected index can stay the same when a tab is removed or moved
     -- between groups. Each transcript/version belongs to its host slot.
-    local selected=(window.tabs or EMPTY)[window.tab]
     local tab=selected and selected.slot or window.tab
-    if c.tab~=tab then c.tab=tab;c.version=-1;c.follow=true end
+    if c.tab~=tab then
+      c.tab,c.version,c.follow=tab,-1,not managed
+      c.grab,c.scrollMax,c.groupClickFrame=nil,nil,nil
+    end
   end
-  local version,lines,reset,count=call("chat","Text",c.slot,c.version,true,ui.GetSetting("chat.timestamps")=="1",true)
-  if version~=c.version and lines then
+  -- Managed tabs own timestamps, formatting and collapsible groups. Older
+  -- hosts expose only the shared timestamp switch and a flat transcript.
+  local stamps
+  if not managed then stamps=ui.GetSetting("chat.timestamps")=="1" end
+  local version,lines,reset,count=call("chat","Text",c.slot,c.version,true,stamps,true,managed,managed)
+  local changed=version~=c.version and lines~=nil
+  if changed then
     c.version=version
     if reset then stml.UpdateLines(c,lines,chatTextColor) else stml.AppendLines(c,lines,count,chatTextColor) end
   end
-  local font=call("chat","Info",c.slot) or 3
-  ui.SetCursorScreenPos(box.x,box.y);ui.PushChatFont(math.max(0,math.min(10,font)))
-  ui.BeginChild("##source-chat-output",box.w,box.h,false,0)
-  local bottom=ui.GetScrollY()>=ui.GetScrollMaxY()-2
+  local font=math.max(0,math.min(10,call("chat","Info",c.slot) or 3))
+  local face=call("chat","FontFace",c.slot)
+  local hidden=selected and selected.scrollbar==false
+  local x,y,w,h,flags,requested=box.x,box.y,box.w,box.h,0
+  if hidden then c.grab=nil end
+  if R.ChatRegion then
+    x,y,w,h,flags,requested=R.ChatRegion(instance,hidden and withoutChatRail(c,node) or node,box,c)
+  end
+  if hidden then flags=flags | ((ui.WindowFlags or EMPTY).NoScrollbar or 0);requested=nil end
+  ui.SetCursorScreenPos(x,y);ui.PushChatFont(font,face)
+  ui.BeginChild("##source-chat-output",w,h,false,flags)
+  local drawnY,drawnMax=c.scrollY,c.scrollMax
+  c.scrollY,c.scrollMax=ui.GetScrollY(),ui.GetScrollMaxY()
+  local bottom=c.scrollY>=c.scrollMax-2
   local width,height=ui.GetContentRegionAvail();local pw,ph=ui.CalcTextSize("Wg il")
-  if c.wrapWidth~=width or c.fontWidth~=pw or c.fontHeight~=ph then
+  local revision=ui.GetIO().fontRevision
+  if c.wrapWidth~=width or c.fontWidth~=pw or c.fontHeight~=ph
+      or c.font~=font or c.face~=face or c.fontRevision~=revision then
     c.wrapWidth,c.fontWidth,c.fontHeight=width,pw,ph
-    c.wrapKey=tostring(width)..":"..tostring(pw*4096+ph)
+    c.font,c.face,c.fontRevision=font,face,revision
+    c.wrapKey=(c.wrapKey or 0)+1
+    changed=true
   end
   stml.DrawLines(c,width,height,c.wrapKey,c.onLink)
   local page=call("chat","Page",c.slot)
-  if page then ui.SetScrollY(math.max(0,ui.GetScrollY()+page*math.max(1,height-8*(box.s or 1))))
-  elseif bottom or c.follow then ui.SetScrollHereY(1) end
+  local step=math.max(1,height-8*(box.s or 1))
+  if c.groupClickFrame and memoFrame()-c.groupClickFrame>1 then c.groupClickFrame=nil end
+  if managed then
+    scrollTab(c.slot,c.tab,page,step,c.follow,c.groupClickFrame~=nil)
+  elseif requested==nil then
+    if page then ui.SetScrollY(math.max(0,c.scrollY+page*step))
+    elseif bottom or c.follow then ui.SetScrollHereY(1) end
+  end
+  -- Let the host track this tab even on drag frames. Its saved position
+  -- takes effect on return, while direct scrollbar input wins this frame.
+  if requested~=nil then ui.SetScrollY(requested);c.scrollY=requested end
+  -- The XML thumb paints before BeginChild can report this frame's scroll
+  -- range. ImGui also applies new content heights and requests next frame.
+  -- Refresh only this window until the painted thumb catches up.
+  if not hidden and flags~=0 and (changed or c.viewHeight~=height or page or requested~=nil
+      or c.follow or drawnY~=c.scrollY or drawnMax~=c.scrollMax) then
+    local redraw=rawget(ui,"RedrawIn") or ui.GetFrameCount
+    redraw(0)
+  end
+  c.viewHeight=height
   c.follow=false
   ui.EndChild();ui.PopFont()
 end
-local function chatInput(screen,node,box)
+local function chatInput(screen,node,box,instance,R)
   local c,links=chat(screen),lib("chatlinks")
   local expanded=#c.links>0 and links.Expand(c.links,c.input) or c.input
   local taken,replace=call("chat","TakeFocus",c.slot,expanded)
@@ -1320,7 +1376,11 @@ local function chatInput(screen,node,box)
   if (c.focus or 0)>0 and not ui.IsMouseDown(ui.Mouse.Left) then ui.SetKeyboardFocusHere();c.focus=c.focus-1 end
   local flags=(ui.InputTextFlags or {}).EnterReturnsTrue or 0
   c.inputOpts.moveToEnd=(c.focus or 0)>0
-  local text,enter=ui.InputText("##source-chat-input",c.input,2048,flags,c.inputOpts)
+  local token,vars,clear
+  if R.BeginChatInput then token,vars,clear=R.BeginChatInput(instance,node,box) end
+  local ok,text,enter=pcall(ui.InputText,"##source-chat-input",c.input,2048,flags,c.inputOpts)
+  if token then R.EndChatInput(token,vars,clear) end
+  if not ok then error(text,0) end
   if ui.IsItemActive() then c.focus=0 end
   c.input=text
   if text=="" and next(c.links) then c.links={} end
@@ -1428,6 +1488,42 @@ local function drawInventorySlot(screen,node,box,instance,R)
   return true
 end
 
+local function inventoryPortrait(screen,node,box,instance,R)
+  local fields=node.fields or EMPTY
+  local inset=fields.Style_Border and R.ChromeInsets and R.ChromeInsets(node,instance,box.s or 1) or EMPTY
+  local x,y=box.x+(inset.left or 0),box.y+(inset.top or 0)
+  local w,h=box.w-(inset.left or 0)-(inset.right or 0),box.h-(inset.top or 0)-(inset.bottom or 0)
+  if w<=0 or h<=0 then return false end
+  -- Most skins leave ClassAnim empty for the client. Others supply their
+  -- own portrait, or a background behind the model. Keep their XML order.
+  local artwork,alternate=false,false
+  for _,child in ipairs(node.children or EMPTY)do
+    local art=child.art or EMPTY
+    local animation=art.animation
+    if not animation or animation=="" then animation=(child.fields or EMPTY).Animation end
+    if animation and animation~="" or art.background and art.background~="" then
+      artwork=true
+      local name=id(child)
+      if name=="ClassAnim" or name=="Inv_Portrait" then
+        local shown=P.Shown(screen,child)
+        if shown==nil then shown=call("windows","ChildShown",screen,name) end
+        if shown==true or shown==nil and (child.fields or EMPTY).Visible~=false then alternate=true end
+      end
+    end
+  end
+  if artwork and R.DrawChildren then
+    R.DrawChildren(screen,node,instance,{x=x,y=y,w=w,h=h,s=box.s or 1},P)
+    if alternate then return true end
+  end
+  -- The texture belongs to this frame. Never retain it across a load,
+  -- equipment change or renderer reset. The outer box still owns the drop.
+  if not ui.DrawImage or w<8 or h<8 then return false end
+  local texture=call("character","Portrait",math.floor(w+.5),math.floor(h+.5))
+  if not texture then return false end
+  ui.DrawImage(texture,x,y,x+w,y+h,0,0,1,1,1,1,1,1)
+  return true
+end
+
 function P.DrawControl(screen,node,box,instance,R)
   if node.type=="InvSlot" and (screen=="InventoryWindow" or hotbars[screen]) then
     return drawInventorySlot(screen,node,box,instance,R)
@@ -1439,8 +1535,8 @@ function P.DrawControl(screen,node,box,instance,R)
   elseif key=="ItemDisplayWindow"and node.sourceItemText~=nil and R.PaintText then
     R.PaintText(screen,node,box,instance,node.sourceItemText);return true
   elseif key=="ChatWindow" then
-    if name=="CWChatInput" or node.type=="Editbox" then chatInput(screen,node,box);return true end
-    if name=="CWChatOutput" or node.type=="STMLbox" then chatOutput(screen,node,box);return true end
+    if name=="CWChatInput" or node.type=="Editbox" then chatInput(screen,node,box,instance,R);return true end
+    if name=="CWChatOutput" or node.type=="STMLbox" then chatOutput(screen,node,box,instance,R);return true end
   elseif key=="InventoryWindow" then
     if node.type=="Listbox" and (name=="EI_ItemList" or name=="ProgressionList") then
       ui.SetCursorScreenPos(box.x,box.y)
@@ -1449,11 +1545,14 @@ function P.DrawControl(screen,node,box,instance,R)
     end
     if name=="IW_CharacterView" then
       R.PaintControl(screen,node,box,instance)
-      -- The current host has no inventory actor texture. Keep the real doll-drop
-      -- action; never substitute the unrelated item-preview actor or a fake portrait.
+      local preview=inventoryPortrait(screen,node,box,instance,R)
       ui.SetCursorScreenPos(box.x,box.y)
       if ui.InvisibleButton("##source-doll",math.max(1,box.w),math.max(1,box.h)) then call("windows","ClickChild",screen,name,"left") end
-      if ui.IsItemHovered() then ui.SetTooltip("Drop held equipment here. Character preview is unavailable in this client.") end
+      if ui.IsItemHovered() then
+        local tip=(node.fields or EMPTY).TooltipReference
+        if type(tip)~="string" or tip=="" then tip="Drop held equipment here." end
+        ui.SetTooltip(preview and tip or tip.." Character preview is unavailable.")
+      end
       return true
     end
   end

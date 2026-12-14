@@ -75,13 +75,21 @@ window moves take precedence. Small viewports may still require manual adjustmen
 Existing saved sizes also take precedence. Use the frame menu's **Reset size**
 to restore a skin's source dimensions, or **Reset position** for its initial placement.
 
-Version 0.2.0 is the first stable release of the twenty-skin pack. The
-inventory grids were checked against 18 classic captures. Text rendering,
-fade and some artwork still differ. The host does not expose an inventory
-character-render texture, so the character-preview area remains empty.
-Missing artwork uses compatible shared resources where available.
-See [validation](docs/validation.md) and
-[acceptance](docs/acceptance.md).
+## 1.0.0 release candidate
+
+Alt+right-click a frame and choose **Skin layouts...** to save layouts,
+preview changes, snap windows to a grid or switch between Classic and
+Enhanced controls. Use **Tools** for Modern managers and active add-ons.
+See [layouts, import and recovery](docs/features.md).
+
+This checkout prepares **1.0.0-rc.1**. The previous stable release is
+0.2.0. Importing Classic positions and showing the equipped character need
+a client with the [optional host APIs](docs/interfaces.md). A skin's own
+artwork takes precedence. Older clients keep the equipment drop area.
+
+The 18 Classic references cover inventory and hotbar layouts. Text,
+opacity, artwork and some control positions still differ. See
+[validation results](docs/validation.md) and [acceptance checks](docs/acceptance.md).
 
 ## Package contents
 

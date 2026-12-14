@@ -4,6 +4,121 @@ The normal addon ships all twenty Lua layout sets. Startup uses its installed
 `lib/layouts/` modules and approved Default inheritance, without a local compiler
 or private `ui-data/` setup. No XML renderer is shipped or used.
 
+## Version 1.0.0-rc.1
+
+This candidate remains below the stable release threshold. The package
+contains twenty interfaces. It updates Lua and attribution files only.
+The release archive retains the 0.2.0 artwork and layout resources.
+
+### Offline checks
+
+- Native installation, update from 0.2.0 and reinstall each matched all
+  1,256 installed files against the archive. A saved test position survived
+  update and reinstall.
+- The add-on suite passed 153 tests on Windows and its two skipped symlink
+  cases under Ubuntu. The companion client at `b3bb15e5` passed eight test
+  groups each on Linux and Windows. A Windows script timeout under load
+  required a separate run of the eighth group with normal temporary paths.
+  The tests include an in-process mock server. Windows used local game
+  assets. Linux did not. Neither run used optional recorded combat vectors.
+- An isolated character profile exercised save, restart, grid snapping,
+  free dragging with Shift, scaling, position import, stale preview
+  rejection and undo. Resizing from 3440 × 1440 to 1024 × 768 at 150%
+  canceled the obsolete preview without writing positions. At 800 × 600
+  and 200%, scrolling brought Apply into view and the click applied once.
+- The compatible input host dispatched 16 icon actions and 48 other
+  control actions across Default, Duxa, Nemesis and Vert. Those checks
+  compare target actions and hit identities. Absolute coordinates can move.
+- All twenty skins selected the Modern body for inventory, player, group,
+  target, extended target, the first hotbar, buffs, songs, spell gems and
+  the first chat window while retaining the skinned breath window. The 200
+  selections establish routing, not gameplay coverage for every action.
+- All 88 native cached versus forced draws matched exactly in geometry,
+  icon bounds and RGB pixels. The comparison found a one-frame discrepancy
+  in chat while developing this candidate. The scrollbar now follows the
+  settled child range before replay. Cases cover all skins at 1920 × 1080
+  (100%) and 1280 × 720 (125%) in HUD and inventory scenes, plus a changing
+  HUD and 1600 × 900 (75%) inventory in the four priority skins.
+
+### Modern CPU comparison
+
+The workload used 20 extended targets, a full group, spell gems, effects,
+hotbuttons and an active cast. Changing health updates every third frame.
+The selected target changes 20 times over 360 frames. The test used a
+Windows Release host, 1920 × 1080 at scale 1, 60 warm-up frames and three
+trials per skin per HUD. It required actual window reuse. The reported
+time is the median across trials of the named Lua CPU statistic, in ms.
+
+| Interface | Steady p50 | Changing p50 | Changing p95 |
+| --- | ---: | ---: | ---: |
+| Modern | 0.0983 | 1.0680 | 2.9539 |
+| Default | 0.0902 | 0.1595 | 4.9483 |
+| Duxa | 0.0461 | 0.1402 | 6.1801 |
+| Nemesis | 0.0622 | 0.1090 | 4.7436 |
+| Vert | 0.0758 | 0.1047 | 4.5910 |
+| Drakah Pers Adeptus | 0.0687 | 0.0994 | 4.2035 |
+| Graphite | 0.4084 | 1.0392 | 9.4198 |
+| Lodidodi | 0.0829 | 0.1845 | 10.4452 |
+
+19 of 20 skins met the steady limit of 1.10 times Modern. Graphite's
+hotbar includes an active timer and repainted throughout the test.
+All twenty changing medians were lower than Modern's. Only WoW met the
+changing p95 limit of 1.20 times Modern, measuring 3.5388 ms. This leaves
+the performance gate open. The timing worker serialized samples on one
+logical processor, with other workloads active on the machine. Modern's
+changing p95 ranged from 1.5760 to 3.4510 ms. Treat the precise ratios
+as provisional and repeat on an idle system before drawing conclusions
+about small differences. See [performance checks](acceptance.md#measuring-performance).
+
+In an independent frame trace, target switches accounted for 13 of Default's
+18 slowest frames, 16 for Duxa, 16 for Graphite, 14 for Lodidodi and 17 for
+WoW. Modern also spent 14 of its slowest 18 frames on switches. The fixture
+bumps the general game revision on each switch. That invalidates more windows
+than a health update alone. In this trace Default's median time was 0.0693 ms
+without a new update, 1.4521 ms with only health changes and 3.1025 ms on a
+target switch. The corresponding Modern values were 0.5476, 0.7306 and
+1.6892 ms. A change to the active target must still invalidate old effects,
+names, click targets and timers together.
+
+For a second comparison on the same candidate, three sequential runs
+rotated the order of Modern, Default and WoW. Median changing p95 was
+1.8099 ms for Modern, 2.7350 ms for Default and 3.9734 ms for WoW. Both
+skins exceeded the 2.1719 ms limit. WoW's apparent pass in the larger
+sweep did not repeat.
+
+### Offscreen rendering
+
+Both Vulkan adapters returned nonempty readbacks in all 42 runs, covering
+Modern and each of the 20 skins at 1920 × 1080. Each run warmed up for 80
+frames and sampled 240. On AMD, the median of the skins' median GPU times
+was 0.0864 ms, with 0.0358 ms for Modern. On NVIDIA it was 0.0318 ms,
+with 0.0328 ms for Modern. These timings cover replay of the synthetic
+HUD draw lists. They exclude Lua layout, a populated world, the character
+portrait and display presentation.
+
+### Classic coverage
+
+The 18 supplied references show one state per skin. After aligning each
+inventory's outer frame, all 18 equipment grids matched the measured
+relative offset. This is a geometry check. The median normalized
+correlation for the slot edges was 0.709. The comparison uses a different
+character, equipment, background and a CPU fixture font atlas. There is
+no pixel equality result against Classic. The PO2 Alternate and QQ Custom
+interfaces have no corresponding Classic reference.
+
+Earlier eight-slot bag probes matched the observed column count and pitch
+in 16 of 18 cases, including cases with narrow saved widths. The supplied
+Nemesis capture uses a different variant from Nemesis Stock. Takus used a
+single column in the reference and three in the fixture. Hotbar controls,
+font rasterization, opacity and artwork still differ. The extra space in
+QQ UI preserves access to slots. Exact Classic hover, press, checked and
+disabled states remain unverified.
+
+The tests do not cover a live server, a physical controller or the equipped
+character's appearance on a live GPU model. Client-restricted editors
+remain accessible through the built-in interface. See [layouts and
+recovery](features.md) and [client restrictions](interfaces.md#client-restrictions).
+
 ## Version 0.2.0
 
 Preview 17 was the internal test build for 0.2.0. The public release has

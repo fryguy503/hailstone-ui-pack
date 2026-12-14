@@ -151,4 +151,38 @@ end))
 if capturing then ui.window=registrar end
 context.menuImporting=previous
 if not imported[1] then error(imported[2],0) end
+-- Load the editor on the first request. The closed callback reads no host
+-- state and opening it invalidates even an otherwise fully kept HUD.
+if not context.privateOwner and API.session and API.session.InGame then
+  local manager
+  -- ChildState returns nil when the client does not own a model for this
+  -- window. Keep older clients free of menu entries that would do nothing.
+  function context.canShow(name)
+    local windows=API.windows
+    return windows and windows.Show and windows.ChildState and windows.ChildState(name,"")~=nil
+  end
+  function context.layoutMenu(screen)
+    -- The Unit Frame and Buff & Song Bar managers are already supplied by
+    -- the inherited frame menus. These two live elsewhere in Modern.
+    if screen:match("^Chat%d+$") then
+      if context.canShow("ChatWindowManagerWindow") and ui.MenuItem("Chat Window Manager") then
+        API.windows.Show("ChatWindowManagerWindow",true)
+      end
+    elseif screen=="InventoryWindow" or screen=="BankWnd" or screen=="BigBankWnd"
+        or screen:match("^Pack%d+$") or screen:match("^BankPack%d+$")
+        or screen:match("^SharedBankPack%d+$") or screen:match("^Bag%d+$") then
+      if context.canShow("InventoryManagerWnd") and ui.MenuItem("Advanced Inventory") then
+        API.windows.Show("InventoryManagerWnd",true)
+      end
+    end
+    if ui.MenuItem("Skin layouts...") then
+      manager=manager or dofile("lib/pack_layout_manager.lua")
+      manager.Open(screen)
+      ui.Invalidate()
+    end
+  end
+  registrar("UI Pack Layouts",function()
+    if manager and manager.open then manager.Draw() end
+  end)
+end
 return table.unpack(imported,2,imported.n)

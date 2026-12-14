@@ -859,6 +859,153 @@ local function withShippedSkin(skin,revision,checkSkin)
   checkSkin(R.New(profile))
   api.interfaces.LoadBase,dofile=previousBase,previousDofile
 end
+run("Duxa missing book panels use only matching inherited sheets and crops",function()
+  withShippedSkin("DuxaUI-stock","inherited-book",function(I)
+    S.interfaceImages,S.assetInfo={},{}
+    for i=1,4 do
+      local name="A_Book"..i
+      local source=I.index.animations[name].frames[1]
+      local original=I.index.images[source.image]
+      local part=I.index.animations["Default_SpellBook"..i].frames[1]
+      local sheet=I.index.images[part.image]
+      S.assetInfo[original.path]=false
+      S.interfaceImages[sheet.interface_path]={"base"..i,sheet.width,sheet.height}
+      check(R.Animation(I,name,box))
+      local d=S.draws[#S.draws]
+      equal(d[1],"base"..i);equal(d[6],source.rect.x/sheet.width);equal(d[7],source.rect.y/sheet.height)
+      equal(d[8],(source.rect.x+source.rect.w)/sheet.width);equal(d[9],(source.rect.y+source.rect.h)/sheet.height)
+      local x=part.rect.x
+      S.frame=S.frame+1;part.rect.x=x+1
+      check(not R.Animation(I,name,box),"a changed crop invalidates the substitution")
+      part.rect.x=x
+      S.frame=S.frame+1;S.interfaceImages[sheet.interface_path][2]=sheet.width*2
+      check(not R.Animation(I,name,box, nil,0),"refuse sheets with different actual dimensions")
+      S.frame=S.frame+1;S.assetInfo[original.path]={"source"..i,original.width,original.height}
+      check(R.Animation(I,name,box));equal(S.draws[#S.draws][1],"source"..i)
+    end
+  end)
+end)
+run("combo art follows popup state without adding a hit target or losing host selection",function()
+  local I,index=artFixture()
+  index.templates.Arrow={fields={Normal="A",Flyby="B",Pressed="C",PressedFlyby="D",Disabled="E"}}
+  index.templates.Window={fields={VSBTemplate={UpButton={Normal="F"}}}}
+  ui.ComboFlags={NoArrowButton=32}
+  ui.StyleVar.FramePadding,ui.StyleVar.ScrollbarSize=13,14
+  local oldVar,oldFont,oldCombo=ui.PushStyleVar,ui.PushFont,ui.BeginCombo
+  local styles,face,preview,flags,limits={}
+  ui.PushStyleVar=function(id,x,y)styles[id]={x,y};oldVar(id,x,y)end
+  ui.PushFont=function(n)face=n;oldFont(n)end
+  ui.BeginCombo=function(id,p,f)preview,flags=p,f;return oldCombo(id)end
+  ui.SetNextWindowSizeConstraints=function(...)limits={...}end
+  local combo=node("Combobox","Pick",0,0,72,22,{Button="Arrow",DrawTemplate="Window",ListHeight=84})
+  combo.font=5;combo.colors.TextColor={.4,.6,.7,1}
+  local root=plan(combo)
+  local function render(hover,pressed,open,enabled,u)
+    S.hover=hover;S.active["##combo:Pick"]=pressed;S.combo=open;S.states.Pick={enabled=enabled}
+    S.events,S.draws,S.texts={},{},{}
+    check(R.Draw("Test",root,I,box))
+    equal(face,5);equal(flags,32);equal(preview,"")
+    equal(styles[13][2],4);equal(styles[14][1],8);equal(limits[1],72);equal(limits[4],84)
+    equal(#S.draws,1)
+    equal(S.draws[1][6],u/64);equal(S.draws[1][2],74);equal(S.draws[1][3],27)
+    equal(#S.texts,1);equal(S.texts[1][7],"A");equal(S.texts[1][3],enabled and .4 or I.palette.disabled[1])
+    for _,event in ipairs(S.events)do check(event.kind~="hit","native combo is the only control")end
+  end
+  render(false,false,false,true,0)
+  render(true,false,false,true,8)
+  render(true,true,false,true,24)
+  S.click["B##2"]=true
+  render(true,false,true,true,16)
+  equal(actions("windows","ComboSelect")[1][5],1)
+  render(true,false,true,false,32)
+  equal(#actions("windows","ComboSelect"),0)
+  S.frame=S.frame+1;S.assetInfo={[index.images.atlas.path]=false};S.draws={}
+  check(R.Draw("Test",root,I,box));equal(flags,0);equal(preview,"A");equal(#S.draws,0)
+  ui.PushStyleVar,ui.PushFont,ui.BeginCombo=oldVar,oldFont,oldCombo
+  ui.ComboFlags,ui.SetNextWindowSizeConstraints=nil,nil
+  ui.StyleVar.FramePadding,ui.StyleVar.ScrollbarSize=nil,nil
+end)
+run("edit and list controls select their source font and retain native scrollbar colors",function()
+  local I=artFixture()
+  local pushed,faces={},{}
+  local oldFont,oldColor=ui.PushFont,ui.PushStyleColor
+  ui.PushFont=function(n)faces[#faces+1]=n;oldFont(n)end
+  ui.PushStyleColor=function(key,...)pushed[key]={...};oldColor(key,...)end
+  ui.Col.ScrollbarBg,ui.Col.ScrollbarGrab,ui.Col.ScrollbarGrabHovered,ui.Col.ScrollbarGrabActive=21,22,23,24
+  local edit=node("Editbox","Search");edit.font=2
+  local list=node("Listbox","Results",0,22,140,65);list.font=4
+  check(R.Draw("Test",plan(edit,list),I,box))
+  equal(faces[1],2);equal(faces[2],4);equal(#faces,2)
+  for i=21,23 do check(pushed[i][1]<pushed[i+1][1]);equal(pushed[i][4],1)end
+  ui.Col.ScrollbarBg,ui.Col.ScrollbarGrab,ui.Col.ScrollbarGrabHovered,ui.Col.ScrollbarGrabActive=nil,nil,nil,nil
+  ui.PushFont,ui.PushStyleColor=oldFont,oldColor
+end)
+run("chat scrollbar responds to line, page and drag gestures and falls back to native scrolling",function()
+  local I,index=artFixture()
+  ui.WindowFlags={NoScrollbar=8}
+  local rail={UpButton={Normal="A",Pressed="B"},DownButton={Normal="C",Pressed="D"},
+    Thumb={Top="E",Middle="F",Bottom="G"},MiddleTextureInfo="atlas",MiddleTint={R=128,G=128,B=128}}
+  index.templates.Chat={fields={VSBTemplate=rail}}
+  local output=node("STMLbox","CWChatOutput",0,0,200,100,{DrawTemplate="Chat",Style_VScroll=true})
+  local rec={scrollMax=200,scrollY=100,fontHeight=12}
+  local function stroke(y,down,clicked)
+    S.events,S.draws={},{}
+    S.my=y;S.active["##source-chat-scroll"]=down;S.mouseClicked=clicked and ui.Mouse.Left
+    local x,top,w,h,flags,value=R.ChatRegion(I,output,box,rec)
+    equal(x,10);equal(top,20);equal(w,192);equal(h,100);equal(flags,8)
+    equal(S.draws[1][2],202);equal(S.draws[1][3],28)
+    equal(S.draws[1][10],128/255)
+    return value
+  end
+  equal(stroke(22,true,true),88);equal(S.draws[4][6],8/64,"pressed up")
+  equal(stroke(113,true,true),112);equal(S.draws[5][6],24/64,"pressed down")
+  equal(stroke(50,true,true),0);equal(stroke(90,true,true),200)
+  equal(stroke(60,true,true),100);equal(rec.grab,4)
+  S.hover=false
+  equal(stroke(118,true,false),200);equal(stroke(0,true,false),0)
+  equal(stroke(80,false,false),nil);equal(rec.grab,nil)
+  rec.scrollMax=0
+  equal(stroke(32,false,false),nil);equal(#S.draws,5)
+  for _,event in ipairs(S.events)do check(event.kind~="hit")end
+  local layouts,submitted=0,0
+  ui.CompileImageLayout=function(records)
+    layouts=layouts+1
+    equal(#records,3);equal(records[1][1],0);equal(records[3][2],64)
+    equal(records[3][4],84);equal(records[3][7],8/64);equal(records[3][8],20/32)
+    return records
+  end
+  ui.DrawImageLayout=function(layout,textures,x,y)
+    submitted=submitted+1;equal(x,202);equal(y,28);equal(#textures,#layout)
+    for i=1,#layout do equal(textures[i],S.imageHandle) end
+    return true
+  end
+  for frame=2,3 do
+    S.frame=frame;S.imageHandle="new lease "..frame
+    R.ChatRegion(I,output,box,rec)
+  end
+  equal(layouts,1);equal(submitted,2)
+  ui.CompileImageLayout,ui.DrawImageLayout=nil,nil
+  local function native()
+    local _,_,w,_,flags=R.ChatRegion(I,output,box,rec)
+    equal(w,200);equal(flags,0)
+  end
+  ui.WindowFlags=nil;native()
+  ui.WindowFlags={NoScrollbar=8}
+  S.frame=S.frame+1;S.assetInfo={[index.images.atlas.path]=false};native()
+  ui.WindowFlags=nil
+end)
+run("chat entry draws the requested border without making the input background opaque",function()
+  local I,index=artFixture()
+  index.templates.Edit={fields={Border={Left="A",Middle="B",Right="C"}}}
+  local edit=node("Editbox","CWChatInput",0,0,100,22,{DrawTemplate="Edit",Style_Transparent=true})
+  local token,vars,clear=R.BeginChatInput(I,edit,box)
+  equal(clear,ui.Col.FrameBg);equal(S.colors,token.colors+1);equal(S.fonts,1)
+  equal(#S.draws,2);equal(S.draws[1][6],0);equal(S.draws[2][6],16/64)
+  R.EndChatInput(token,vars,clear)
+  edit.fields.Style_Border=false
+  R.EndChatInput(R.BeginChatInput(I,edit,box))
+  equal(#S.draws,2)
+end)
 run("shipped Vert song controls and Sparxx mana track their authored locations and sizes",function()
   local function verify(skin,screen,kind,pattern,expected)
     withShippedSkin(skin,"fixed-axes",function(I)
@@ -1135,6 +1282,42 @@ run("hotbuttons keep icon tint cooldown direction and mapped key text",function(
   check(cooldown,"cooldown covers the bottom 75 percent")
   local key=false;for _,v in ipairs(S.texts) do if v[7]=="Ctrl+1" then key=true end end
   check(key,"configured hotkey caption survives source presentation")
+end)
+run("packed hotbars omit only idle hits and keep dynamic faces, holds and drops",function()
+  local I=fixture();local p=plan(node("HotButton","HB_Button1",0,0,40,40))
+  p._packColorsNormalized=true
+  local adapter={CanDraw=function()return true end}
+  local id="##hot:HB_Button1"
+  local function draw()
+    S.last=nil;S.draws={};S.texts={}
+    check(R.Draw("HotButtonWnd2",p,I,box,adapter))
+    return S.last
+  end
+  S.hover=false
+  equal(draw(),id,"clients without a window hover query keep their controls")
+  ui.IsWindowHovered=function()return S.hover end
+  S.hotInfo={tex={},enabled=true,cooldown=.5}
+  S.text.HB_Button1={"Ctrl+1",true}
+  equal(draw(),nil);equal(S.draws[1][1],S.hotInfo.tex);equal(S.texts[1][7],"Ctrl+1")
+  S.hotInfo.tex={};S.text.HB_Button1={"Alt+2",true}
+  equal(draw(),nil);equal(S.draws[1][1],S.hotInfo.tex);equal(S.texts[1][7],"Alt+2")
+  S.io.nav_active=true;equal(draw(),id);S.io.nav_active=false
+  S.hover=true;S.mouse[1]={[id]=true};S.down[1]=true
+  equal(draw(),id)
+  S.hover=false;S.mouse={};S.time=.6
+  equal(draw(),id);equal(actions("hotbars","Click")[1][5],"rightheld")
+  S.down={};S.released[1]=true
+  equal(draw(),id);equal(#actions("hotbars","Click"),1)
+  S.released={};equal(draw(),nil)
+  S.hover=true;S.active[id]=true;S.down[0]=true;equal(draw(),id)
+  S.hover=false;S.drag=true;S.pickupMade=true
+  equal(draw(),id);equal(#actions("cursor","PickUp"),1)
+  S.down={};S.active={};S.drag=false;S.released[0]=true
+  equal(draw(),id);equal(#actions("hotbars","Click"),1)
+  S.hover=true;equal(draw(),id);equal(actions("hotbars","Click")[2][5],"left")
+  S.hover=false;S.released={};equal(draw(),nil)
+  p._packColorsNormalized=nil;equal(draw(),id)
+  ui.IsWindowHovered=nil
 end)
 run("hotbutton faces centre wrapped captions and keep keys above live item counts",function()
   local I=fixture();local p=plan(node("HotButton","HB_Button1",0,0,40,40))
@@ -1697,6 +1880,17 @@ run("dynamic presenters measure and paint the selected source font without input
   for _,e in ipairs(S.events)do check(e.kind~="hit","paint-only text must not steal input")end
   S.texts={};S.states.Detail={enabled=false};R.PaintText("Test",n,box,I,"Disabled")
   equal(S.texts[1][3],I.palette.disabled[1])
+  local priorPos,priorHover=ui.GetMousePos,rawget(ui,"IsWindowHovered")
+  local reads=0
+  ui.GetMousePos=function()reads=reads+1;return 15,25 end
+  ui.IsWindowHovered=function()return false end
+  R.PaintText("Test",n,box,I,"Covered")
+  equal(reads,0,"passive group labels should not poll the pointer")
+  equal(S.texts[#S.texts][7],"Covered","the label still paints behind other windows")
+  ui.IsWindowHovered=function()return true end
+  R.PaintText("Test",n,box,I,"Foreground")
+  equal(reads,1,"a hovered label can still show its tooltip")
+  ui.GetMousePos,ui.IsWindowHovered=priorPos,priorHover
   ui.PushFont=original
   local previous=ui.CalcTextSize;ui.CalcTextSize=function()error("synthetic measurement failure")end
   check(not pcall(R.MeasureText,I,n,"Failure"));equal(S.fonts,0,"measurement errors must restore the font stack")
@@ -1729,6 +1923,16 @@ run("batched styles reuse their vectors, update live colors and pop native count
   check(colors~=beforeColors);equal(colors[2],old/2)
   I.palette.text[1]=old
   ui.PushStyleColors,ui.PushStyleVars=nil,nil
+end)
+run("chrome title and fallback border obey explicit fades",function()
+  local I,index=artFixture()
+  index.templates.Window={fields={Titlebar={Middle="B"},Background="A"}}
+  check(R.Chrome(I,box,{template="Window",alpha=.375,titleHeight=16}))
+  equal(#S.draws,2)
+  for _,d in ipairs(S.draws)do equal(d[13],.375) end
+  local border
+  for _,event in ipairs(S.events)do if event.kind=="border" then border=event.args end end
+  equal(border[8],I.palette.border[4]*.375)
 end)
 run("dialog background-only chrome excludes frame titlebar and fallback borders",function()
   local I,index=artFixture()
@@ -2323,6 +2527,8 @@ run("packaged frame instructions keep tint animation and texture live",function(
   check(R.Frame(I,"Border",box));equal(#S.draws,3)
   equal(S.draws[2][1],"first");equal(S.draws[2][6],8/64)
   local geometry=I.frameInstructions.Border[1].quads
+  check(geometry.contained)
+  for _,event in ipairs(S.events)do check(event.kind~="clip","a contained frame keeps its parent clip")end
   local previousDraws=S.draws
   S.frame=S.frame+1;S.time=0.15;S.draws={}
   S.interfaceImages[atlas]={"replacement",128,32}
@@ -2340,9 +2546,63 @@ run("packaged frame instructions keep tint animation and texture live",function(
   check(R.Frame(I,"Border",moved,nil,1,true));equal(#S.draws,2)
   equal(S.draws[1][2],moved.x);equal(S.draws[2][4],moved.x+moved.w)
   equal(#I.frameInstructions.Border,2,"resizing and changing edges do invalidate geometry")
+  S.events={};S.draws={}
+  check(R.Frame(I,"Border",{x=0,y=0,w=6,h=12,s=1}))
+  equal(#S.draws,2);equal(S.events[1].kind,"clip","oversized corners need a local scissor")
+  equal(S.events[1].args[3],6)
   S.frame=S.frame+1;S.interfaceImages={};S.draws={}
   equal(R.Frame(I,"Border",moved),false,"missing atlas must not reuse the previous lease")
   equal(#S.draws,0)
+end)
+run("compiled frames renew sparse leases, invalidate UVs and keep optional hosts working",function()
+  S.bundled=true
+  local atlas={path="uifiles/test/frame.tga"}
+  local fill={path="uifiles/test/fill.tga"}
+  files={["lib/layouts/index.lua"]={version=2,portable=1,windows={},images={Edge=atlas,Fill=fill},
+    animations={
+      Cap={frames={{image="Edge",rect={x=4,y=0,w=8,h=8}}}},
+      Tile={cycle=true,frames={
+        {image="Fill",rect={x=8,y=0,w=8,h=8},duration=100},
+        {image="Fill",rect={x=16,y=0,w=8,h=8},duration=100},
+      }},
+    },templates={Bar={fields={Left="Cap",Middle="Tile",Right="Cap"}}}}}
+  parentFiles={}
+  local I=R.New({id="compiled-draw-list",index="lib/layouts/index.lua"})
+  local count,submits,last,leases,place=0,0
+  ui.CompileImageLayout=function(records)
+    count=count+1
+    equal(#records,3)
+    for _,rec in ipairs(records)do equal(#rec,8)end
+    return records
+  end
+  ui.DrawImageLayout=function(layout,textures,x,y,r,g,b,a)
+    submits=submits+1
+    if leases then equal(leases,textures,"reuse the texture vector")end
+    leases,last,place=textures,layout,{x,y,r,g,b,a}
+    return true
+  end
+  local function frame(at,cap,tile,w)
+    S.time=at;S.frame=S.frame+1
+    S.assetInfo={[atlas.path]=cap and {cap,w or 64,32} or false,[fill.path]=tile and {tile,64,32} or false}
+    return R.Frame(I,"Bar",{x=10+S.frame,y=30,w=96,h=24,s=1},{.1,.2,.3,.4})
+  end
+  check(frame(.05,"cap1","tile1"));equal(count,1);equal(submits,1);equal(#S.draws,0)
+  equal(last[1][1],0);equal(last[1][3],8);equal(last[2][1],8);equal(last[2][3],88)
+  equal(last[3][3],96);equal(last[3][4],24);equal(last[2][5],8/64)
+  equal(leases[1],"cap1");equal(leases[2],"tile1");equal(leases[3],"cap1")
+  check(frame(.08,"cap2","tile2"));equal(count,1);equal(submits,2)
+  equal(leases[1],"cap2");equal(leases[2],"tile2");equal(place[1],10+S.frame);equal(place[6],.4)
+  check(frame(.09,"cap3",nil));equal(leases[2],nil);equal(leases[3],"cap3");equal(count,1)
+  check(frame(.15,nil,"tile4"));equal(leases[1],nil);equal(leases[3],nil);equal(count,2)
+  equal(last[2][5],16/64)
+  check(frame(.16,"cap5","tile5"));equal(count,3);equal(last[1][5],4/64)
+  check(frame(.17,"cap6","tile6",128));equal(count,4);equal(last[1][5],4/128)
+  check(not frame(.18,nil,nil));equal(submits,6);equal(#S.draws,0)
+  ui.CompileImageLayout=function()return nil end
+  check(frame(.19,"cap7","tile7"));equal(#S.draws,3);equal(submits,6)
+  ui.CompileImageLayout=nil
+  check(frame(.19,"cap8","tile8"));equal(#S.draws,6);equal(submits,6)
+  ui.DrawImageLayout=nil
 end)
 run("older UI APIs keep game artwork without an InterfaceImage method",function()
   local method=rawget(api.assets,"InterfaceImage");rawset(api.assets,"InterfaceImage",nil)
