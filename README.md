@@ -82,12 +82,12 @@ preview changes, snap windows to a grid or switch between Classic and
 Enhanced controls. Use **Tools** for Modern managers and active add-ons.
 See [layouts, import and recovery](docs/features.md).
 
-This checkout prepares **1.0.0-rc.1**. The previous stable release is
+This checkout prepares **1.0.0-rc.2**. The previous stable release is
 0.2.0. Importing Classic positions and showing the equipped character need
 a client with the [optional host APIs](docs/interfaces.md). A skin's own
 artwork takes precedence. Older clients keep the equipment drop area.
 
-The 18 Classic references cover inventory and hotbar layouts. Text,
+The 18 Classic references cover inventory, hotbar, chat and backpack layouts. Text,
 opacity, artwork and some control positions still differ. See
 [validation results](docs/validation.md) and [acceptance checks](docs/acceptance.md).
 

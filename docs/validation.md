@@ -4,6 +4,105 @@ The normal addon ships all twenty Lua layout sets. Startup uses its installed
 `lib/layouts/` modules and approved Default inheritance, without a local compiler
 or private `ui-data/` setup. No XML renderer is shipped or used.
 
+## Version 1.0.0-rc.2
+
+This build remains a release candidate. The high-cost frames exceed the
+changing HUD budget. The Classic screenshots allow geometric comparisons
+in the states they show. They do not establish identical pixels.
+
+### Backpack and input checks
+
+The Takus eight-slot backpack now measures 68 × 134 in two columns by
+default. A saved 35 × 266 size produces one column at a 33-pixel pitch.
+The native fixture opened a synthetic eight-slot bag through the host.
+Right-clicking the border, Alt+right-clicking the border and Alt+right-clicking
+the gap between slots all reached the actual frame menu. Clicking Close
+in each replay dispatched one standard Done action and retired the bag.
+These were scripted ImGui events.
+
+The measurements now match the column count and row pitch of 17 of
+the 18 Classic bag references. The remaining capture highlights Nemesis
+with 42-pixel spacing. The bundled Nemesis Stock uses 31-pixel cells
+and a 2-pixel gap. It retains its authored dimensions. Inventory grid
+offsets match in 18 of 18 once aligned to the outer window, with a
+median edge correlation of 0.709. Hotbar offsets, fonts, opacity and
+artwork still differ. PO2 Alternate and QQ Custom have no paired captures.
+
+### Health and target updates
+
+The companion client at `d3c93356` keeps stock spell names and decorations
+through isolated health updates. Label overrides, mixed health reads and
+active timers still request redraws. The traces below count frames on which
+the buff window drew during 100 health-only changes per skin. Times are
+median Lua HUD CPU milliseconds for those frames. The final column counts
+target switches in the second candidate's 18 slowest frames overall.
+
+| Skin | Buff draws RC1 → RC2 | Health ms RC1 → RC2 | Switches |
+| --- | ---: | ---: | ---: |
+| Modern | 0 → 0 | 0.731 → 0.726 | 17 |
+| Default | 0 → 0 | 1.452 → 1.449 | 14 |
+| Duxa | 100 → 0 | 2.669 → 1.798 | 17 |
+| Graphite | 100 → 0 | 3.530 → 2.004 | 18 |
+| Lodidodi | 100 → 0 | 4.417 → 3.005 | 17 |
+| WoW | 100 → 0 | 2.515 → 1.951 | 18 |
+
+The same scene as RC1 produced the following medians of three trials.
+Timings are in milliseconds. The last column shows Lua allocation per
+changing frame in bytes, rounded to the nearest byte.
+
+| Interface | Steady p50 | Changing p50 | Changing p95 | Bytes |
+| --- | ---: | ---: | ---: | ---: |
+| Modern | 0.0946 | 0.5633 | 1.4160 | 732 |
+| Default | 0.0799 | 0.0753 | 2.6082 | 1,044 |
+| Duxa | 0.0830 | 0.0761 | 3.2798 | 941 |
+| Nemesis Stock | 0.0520 | 0.0731 | 3.1212 | 265 |
+| Vert | 0.0551 | 0.0751 | 2.9639 | 1,081 |
+| Graphite | 0.3779 | 0.4201 | 4.2033 | 489 |
+| Lodidodi | 0.0472 | 0.0777 | 5.1830 | 1,835 |
+| WoW | 0.0466 | 0.0735 | 3.3727 | 363 |
+
+19 of 20 skins met the steady target. Graphite's active casting timer
+continues to repaint its hotbar. All 20 changing medians were lower than
+Modern's. No skin met the 1.6992 ms changing p95 limit. Switching targets
+20 times in 360 frames invalidates the general game revision on more than
+5% of frames. Effects, names, hit targets and attached windows must all stay
+current when a target changes. These measurements use serialized sampling
+with other work running on the machine. Compare skins within a run.
+
+After the other test jobs finished, three additional rounds rotated the
+order of Modern, Default and WoW, running one at a time. The median of the
+three changing p95 values was 1.3446 ms for Modern, 2.4839 ms for Default
+and 2.9550 ms for WoW. Neither skin reached the 1.6135 ms limit.
+
+### Rendering and compatibility
+
+- All 88 cached and forced draw pairs matched in RGB, geometry and icon
+  bounds in the same Hailstone scenarios as RC1. This compares two
+  Hailstone rendering paths.
+- Both Vulkan adapters produced nonempty images for Modern and all 20
+  skins. Across the 20 skins the median GPU p50 was 0.0870 ms on AMD and
+  0.0271 ms on NVIDIA. Modern measured 0.0348 and 0.0287 ms respectively.
+  The 42 runs used the same offscreen workload as RC1.
+- All 200 Modern body selections and 64 input dispatches passed. The input
+  comparison used an earlier compatible host. All twenty skins also
+  opened inventory with the earlier Lua bridge without the new portrait
+  or occupied-slot APIs.
+- An independent rebuild matched the package byte for byte. The fresh
+  install, upgrade from 0.2.0 and reinstall each matched 1,256 files.
+  Both updates retained the test position. Only Lua files and the
+  attribution notice changed inside the archive relative to 0.2.0.
+
+### Test scope
+
+Both Windows and Linux passed all eight client test groups, including
+mock-server tests. Windows used local game assets. Linux did not. Neither
+used recorded vectors. The add-on passed 153 tests on Windows and both
+skipped symlink tests on Linux. The isolated Linux client checks also
+passed. The Linux build warned in three unchanged files. Windows used
+native MSVC. No client was connected to a live server. A physical controller,
+live character appearance, and all combinations of Modern and Classic
+input remain outside this coverage.
+
 ## Version 1.0.0-rc.1
 
 This candidate remains below the stable release threshold. The package

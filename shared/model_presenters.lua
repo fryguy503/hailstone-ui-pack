@@ -397,14 +397,20 @@ local function prepare(screen,plan,instance,observed,R)
   end)
   -- An ordinary eight-slot backpack uses the snap-to-children tile, two
   -- columns at its default size. StandardSize is a design-time rectangle.
-  -- Keep the Done variant when a skin has no functioning title-bar close.
+  -- Takus explicitly suppresses the title but keeps the bag closable. The
+  -- exposed frame accepts Alt + right-click > Close via the host's bag
+  -- callback. Keep Done for a missing title asset or an inaccessible frame.
   s.compactWidth,s.minimumWidth,s.minimumHeight=nil,nil,nil
   local fields=standard and standard.fields
   if not combine and count==8 and template and fields and fields.SnapToChildren==true
       and fields.HorizontalFirst~=false and R and R.ChromeInsets and R.MeasureChildren then
     local insets=R.ChromeInsets(plan,instance,1)
     local cell=template.rect
-    if insets.close and cell and cell.w>0 and cell.h>0 then
+    local style=plan.fields or emptyChildren
+    local frameClose=style.Style_Titlebar==false and style.Style_Closebox==true
+      and style.Style_Sizable==true and style.Style_Border==true and insets.left>0
+      and has("windows","ClickChild")
+    if (insets.close or frameClose) and cell and cell.w>0 and cell.h>0 then
       local padding=(fields.PaddingLeft or 0)+(fields.PaddingRight or 0)+2*(fields.Padding or 0)
       s.compactWidth=cell.w*2+(fields.Spacing or 5)+padding
       s.minimumWidth=cell.w+padding+insets.left+insets.right

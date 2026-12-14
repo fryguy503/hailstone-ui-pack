@@ -70,6 +70,14 @@ frame menu includes **Modern hotbar options**. Some features, including the
 hotbar binding editor and Nameplate Manager, require built-in Modern.
 See [Modern controls and restrictions](interfaces.md#choosing-modern-controls).
 
+## Narrow backpacks
+
+Takus starts an ordinary eight-slot backpack with two columns. At 100%
+scale, resize it to 35 × 266 for a single column. There is no title bar
+on this bag. Alt+right-click its border or the gap between slots and
+choose **Close**. The menu uses the same bag action as **Done**. Bags
+that lack a usable frame or close action keep their button.
+
 ## Controllers and recovery
 
 With a connected controller, **Interface → Use controller here** requests

@@ -249,7 +249,7 @@ do
     local inset=sourceInsets(source,live,1)
     local cw,ch,minW,minH=M.Size("Pack1",source,live,actual)
     local small=live.modelPresenters.Pack1
-    if inset.close then
+    if inset.close or name=="Takus-stock" then
       eq(small.tile,"ContainerStandard_Items")
       eq(M.Shown("Pack1",node("Button","StandardDoneButton")),false)
       local gap=small.tileNode.fields.Spacing
@@ -268,6 +268,46 @@ do
         end
       end)
       eq(cells,8)
+      if name=="Takus-stock" then
+        -- A saved 35x266 backpack in Classic uses the full height for eight
+        -- cells. The design default remains two columns when no size is saved.
+        eq(inset.close,nil);eq(inset.left,2);eq(inset.top,2)
+        eq(cw,68);eq(ch,134);eq(minW,35);eq(minH,35)
+        local oldDraw=actual.Draw
+        local count=0
+        actual.Draw=function(screen,prepared,instance,area)
+          eq(area.w,31);eq(area.h,262)
+          actual.VisitChildren(screen,prepared,instance,area,function(n,at,visible)
+            if (n.name or ""):match("^Container_Slot:%d+$") then
+              eq(at.x,2);eq(at.y,2+33*count);eq(visible.w,31);eq(visible.h,31)
+              count=count+1
+            end
+          end)
+          return true
+        end
+        check(M.Draw("Pack1",source,live,{x=2,y=2,w=35-inset.left-inset.right,
+          h=266-inset.top-inset.bottom,s=1},actual))
+        actual.Draw=oldDraw
+        eq(count,8)
+        -- A broken title asset, disabled close, or absent frame must leave
+        -- a clickable Done. Alter only the synthetic plan under test.
+        for _,key in ipairs({"Style_Titlebar","Style_Closebox","Style_Border","Style_Sizable"}) do
+          local altered={}
+          for k,v in pairs(source)do altered[k]=v end
+          altered.fields={}
+          for k,v in pairs(source.fields)do altered.fields[k]=v end
+          altered.fields[key]=not source.fields[key]
+          actual.ChromeInsets=function()return inset end
+          M.Size("Pack2",altered,live,actual)
+          eq(live.modelPresenters.Pack2.tile,"ContainerStandardWithDone_Items")
+          eq(M.Shown("Pack2",node("Button","StandardDoneButton")),true)
+        end
+        actual.ChromeInsets=function()return {left=0,right=0,top=0,bottom=0} end
+        M.Size("Pack2",source,live,actual)
+        eq(live.modelPresenters.Pack2.tile,"ContainerStandardWithDone_Items")
+        eq(M.Shown("Pack2",node("Button","StandardDoneButton")),true)
+        actual.ChromeInsets=sourceInsets
+      end
     else
       eq(small.tile,"ContainerStandardWithDone_Items")
       eq(M.Shown("Pack1",node("Button","StandardDoneButton")),true)
@@ -349,7 +389,11 @@ currentContext.renderer=R;currentContext.paths={}
 R.Resolve=function()return sourcePlan end;R.TrackWindow=function()end;R.CanDraw=function()return false,"old audit gate"end
 R.WindowChrome=function()eq(currentContext.sourceManagedPanel,false)end
 local base={T={Hit=function()return false end}}
-base.Window=function(screen,title,opts,body)local width,height=opts.size(1);body(0,0,width,height,1)end
+local menuClose=false
+base.Window=function(screen,title,opts,body)
+  local width,height=opts.size(1);body(0,0,width,height,1)
+  if menuClose then opts.onClose() end
+end
 base.Dialog=function()error("Model source body must use full outer frame")end
 hs.UI.windows.Shown=function()return true end
 hs.UI.interfaces={LoadBase=function(path)eq(path,"lib/hud.lua");return base end}
@@ -496,6 +540,21 @@ do
   ownsScroll=false;window();check(childBegins>before);eq(draws,3);eq(tools,3);balanced()
   window({size=function()shown=false;bagCount=0;return 300,220 end})
   eq(draws,3);eq(tools,3);balanced() -- close/destruction during inherited initialization
+  -- With no title control the frame menu must still get the host's bag
+  -- action. The native HUD invokes it after drawing the body.
+  local chrome,click=R.ChromeInsets,hs.UI.windows.ClickChild
+  R.ChromeInsets=function()return {left=2,right=2,top=2,bottom=2,titleHeight=0}end
+  hs.UI.windows.ClickChild=function(screen,id,phase)
+    eq(screen,"Bag1");eq(id,"StandardDoneButton");eq(phase,"left")
+    closes=closes+1;shown=false
+  end
+  shown,bagCount,menuClose=true,8,true
+  window({size=function()return 300,220 end,onClose=function()
+    hs.UI.windows.ClickChild("Bag1","StandardDoneButton","left")
+  end})
+  eq(closes,4);eq(shown,false);eq(draws,4);eq(tools,4);balanced()
+  menuClose=false
+  R.ChromeInsets,hs.UI.windows.ClickChild=chrome,click
   shown=true;bagCount=4
   R.Draw=function()return false,"Container model detailed reason" end
   local ok,why=pcall(window)
@@ -506,13 +565,13 @@ do
   eq(ok,false);eq(why,"original source file.lua:42: draw failed")
   eq(instance.messages["presenter:Bag1"],why);balanced()
   R.Draw=function()shown=false;return false,"Model retired during draw" end
-  check(pcall(window));eq(tools,3);balanced()
+  check(pcall(window));eq(tools,4);balanced()
   shown=true;R.Draw=function()return true end
-  window();eq(instance.messages["presenter:Bag1"],nil);eq(tools,4);balanced()
+  window();eq(instance.messages["presenter:Bag1"],nil);eq(tools,5);balanced()
   -- Explicit custom-dialog visibility is not a transition to a closed model.
   shown=false;R.Resolve=function()return sourcePlan end
   H.Dialog("SkillsWindow","Custom dialog",{shown=true,size=function()return 300,220 end},function()end)
-  eq(tools,5);balanced()
+  eq(tools,6);balanced()
 
   -- Consecutive windows reuse source-draw rectangles without sharing live
   -- geometry with a nested callback. An error in that callback frees its slot.
