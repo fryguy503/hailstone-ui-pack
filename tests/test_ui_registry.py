@@ -2,6 +2,7 @@ import hashlib
 import importlib.util
 import json
 from pathlib import Path
+import tempfile
 import unittest
 import zipfile
 
@@ -24,10 +25,15 @@ class UiRegistryTests(unittest.TestCase):
         self.assertEqual(sum(name.endswith("/ui.ini") for name in owned), 20)
         self.assertTrue(all(name=="LICENSE" or name.startswith("ui/") for name in owned))
         self.assertIn("ui/default/zz_pack.lua", owned)
-        with zipfile.ZipFile(ROOT / ("ui-pack-"+catalog["version"]+".zip")) as archive:
-            self.assertEqual(set(owned), set(archive.namelist()))
-            for name, checksum in owned.items():
-                self.assertEqual(checksum, hashlib.sha256(archive.read(name)).hexdigest(), name)
+        spec = importlib.util.spec_from_file_location("ui_pack_sources", ROOT / "tools/package_addon.py")
+        packager = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(packager)
+        with tempfile.TemporaryDirectory() as tmp:
+            _, package = packager.package(catalog["version"], tmp, release=True)
+            with zipfile.ZipFile(package) as archive:
+                self.assertEqual(set(owned), set(archive.namelist()))
+                for name, checksum in owned.items():
+                    self.assertEqual(checksum, hashlib.sha256(archive.read(name)).hexdigest(), name)
         for skin in catalog["skins"]:
             name = f"ui/{skin['id']}/ui.ini"
             self.assertEqual(owned[name], hashlib.sha256((ROOT / name).read_bytes()).hexdigest())

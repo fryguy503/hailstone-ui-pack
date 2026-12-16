@@ -279,6 +279,35 @@ do
   equal(S.drawn.children[1].fields.ButtonDrawTemplate,"SkinButton")
 end
 
+-- A locked meter may still have the same name and an old nonnegative reading.
+do
+  reset()
+  local p,inst=plan(),instance()
+  local authored=node("Gauge","TW_AggroGauge",0,0,80,12,149)
+  local function measure()
+    S.frame=S.frame+1
+    local _,height=M.Size("TargetWindow",p,inst)
+    return height
+  end
+  S.gauges={[149]={0,"0%",0}}
+  S.labels={[28]="a guard",[302]="a guard"}
+  equal(measure(),74,"legacy label fallback")
+  hs.UI.session={TargetIdentity=function()return "selection",false end}
+  equal(measure(),50,"locked to a different guard")
+  equal(M.Shown("TargetWindow",authored),false)
+  hs.UI.session.TargetIdentity=function()return nil end
+  equal(measure(),50,"no selected actor")
+  hs.UI.session.TargetIdentity=function()return "selection",true end
+  equal(measure(),74,"zero is a known reading")
+  check(M.Shown("TargetWindow",authored)~=false)
+  S.gauges[149][3]=-1
+  equal(measure(),50,"unknown reading")
+  hs.UI.session=nil
+  S.labels={}
+  S.gauges[149][3]=0
+  equal(measure(),50,"two blank labels do not identify an actor")
+end
+
 -- Source number/name labels and shared multi-row backgrounds follow their own live buff slot.
 do
   reset();local p=plan({},200,125);local inst=instance()

@@ -113,6 +113,12 @@ must be distinguished from an existing player's saved layout.
 Each integration is detected at runtime. Installing the pack alone cannot
 upgrade an older host.
 
+- UI API 1.27 provides `hs.UI.session.TargetIdentity` and
+  `hs.UI.plugins.MenuActivate`. The Target window checks whether the
+  aggro meter belongs to the selected actor, even when two actors share
+  a name. The Tools menu uses each entry's token and ignores a click if
+  the entry has gone away. Earlier clients use matching nonempty labels
+  and the plugin's current menu position.
 - `hs.UI.character.Portrait` supplies the equipped player's current texture.
   The source equipment-drop target remains active when the texture is
   unavailable. A source illustration such as AYA's is preserved.
@@ -120,12 +126,20 @@ upgrade an older host.
   this character. The editor previews returned positions before applying
   them. Cancel, resize or a change to the underlying layout invalidates
   the proposal. The pack has no access to arbitrary files.
+- `hs.UI.layoutProfiles.Refresh` lets a layout change move an already
+  open dialog. On hosts without it, close the affected dialog before
+  applying a position change.
 - `hs.UI.buffs.Occupied` and `hs.UI.character.GroupGauges` reduce individual
   model lookups. Older hosts use individual reads. Timers, targeting,
   effects and interaction stay with the host.
 - `ui.CompileImageLayout` and `ui.DrawImageLayout` reuse relative image
   rectangles with the current draw's textures, clip and opacity. The Lua
   draw path remains available. Size and crop changes invalidate geometry.
+
+On upstream Hailstone `a8600167`, Classic position import and the equipped
+portrait are unavailable. Equipment drops, skin settings and the client's
+shared layout profiles remain available. The pack uses individual buff and
+group reads on this revision.
 
 See [Skin layouts](features.md) for profile scope and available client tools.
 The built-in client retains control of restricted editors and plugin actions.

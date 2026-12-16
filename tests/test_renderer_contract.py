@@ -24,6 +24,12 @@ def code(path: Path) -> str:
 
 @unittest.skipUnless((CLIENT / "src/ui/lua/lua_imgui.cpp").is_file(), "live client checkout not supplied")
 class RendererContractTest(unittest.TestCase):
+    def test_runtime_uses_hs_without_the_retired_client_global(self):
+        # The numeric EQType locals belong to the source controls.
+        for path in (ROOT / "shared").glob("*.lua"):
+            text = code(path)
+            self.assertNotRegex(text, r'(?<![.\w])eq\s*[.\[]|_G\s*\[\s*["\']eq["\']|_G\.eq\b', path.name)
+
     def test_renderer_uses_registered_imgui_calls(self):
         host = (CLIENT / "src/ui/lua/lua_imgui.cpp").read_text(encoding="utf-8")
         registration = re.search(r"static const luaL_Reg fns\[\]\s*=\s*\{(.*?)\{nullptr, nullptr\}", host, re.S)
@@ -47,22 +53,26 @@ class RendererContractTest(unittest.TestCase):
             text = code(path)
             calls.update(re.findall(r'B\.(?:Call|Function)\("(\w+)"\s*,\s*"(\w+)"', text))
             # Presenter modules use the same guarded two-part call convention.
-            calls.update(re.findall(r'\b(?:call|has)\("(\w+)"\s*,\s*"(\w+)"', text))
+            calls.update(re.findall(r'\b(?:call|has|fn|readMethod|supported)\("(\w+)"\s*,\s*"(\w+)"', text))
             calls.update(re.findall(r'\b(?:API|hs\.UI)\.(\w+)\.(\w+)\s*\(', text))
             # B.Requirements declares dynamically checked dependencies this way.
             required = re.search(r"local required\s*=\s*\{(.*?)\nfunction B.Requirements", text, re.S)
             if required:
                 calls.update(re.findall(r'\{\s*"(\w+)"\s*,\s*"(\w+)"\s*\}', required[1]))
         self.assertGreater(len(calls), 20, "audit must include semantic action adapters")
-        # Older clients resolve the same pack PNG through InterfaceImage. The
-        # renderer fixtures exercise both that fallback and the optional API.
-        optional = {("assets", "InterfaceImageByHash")}
+        # Classic import, portrait and immediate dialog refresh are optional
+        # host extensions. Their absence is exercised in the Lua fixtures.
+        extensions = {("character", "Portrait"), ("windows", "ClassicPlacement"),
+                      ("layoutProfiles", "Refresh")}
+        optional = {("assets", "InterfaceImageByHash"), ("session", "TargetIdentity"),
+                    ("plugins", "MenuActivate")}
+        self.assertTrue(extensions <= calls)
         self.assertTrue(optional <= calls)
         if OPTIONAL_CLIENT:
             candidate = (Path(OPTIONAL_CLIENT) / "src/app/lua_ui_api.inc").read_text(encoding="utf-8")
             available = set(re.findall(r'UI_METHOD\("[^"]+",\s*"(\w+)",\s*"(\w+)"', candidate))
             self.assertTrue(optional <= available, f"missing optional host members: {sorted(optional-available)}")
-        calls -= optional
+        calls -= optional | extensions
         self.assertFalse(calls - exported, f"unregistered hs.UI members: {sorted(calls - exported)}")
 
 

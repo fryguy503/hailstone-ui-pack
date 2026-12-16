@@ -1,6 +1,9 @@
 # Lua client support
 
-The twenty interfaces use the modular `hs.UI` API. The client provides approved
+The twenty interfaces require Hailstone 0.7.5-beta or later. The pack uses
+`ui.Invalidate` when opening the layout editor or applying settings. This
+function and the bundled artwork service are present in 0.7.5-beta and
+absent in 0.7.4-beta. The client provides approved
 base-helper imports (`interfaces.LoadBase`), image lookup, window actions and the generic
 nameplate canvas. The API client is developed and validated independently of
 this addon; installing the addon does not modify the client executable.
@@ -12,10 +15,9 @@ data is owned by the installed addon under `ui/<skin>/lib/layouts/`.
 The running interfaces load these tables through their own module root and the
 approved Default base. They do not read the old private `ui-data/` conversions.
 
-Bundled-art rendering requires client UI API 1.7 and
-`hs.UI.assets.InterfaceImage`. Earlier modular clients remain usable through
-configured game-art lookup or selected-theme drawing when artwork is unavailable.
-The guarded fallback does not require a separate layout compilation step.
+Bundled artwork uses `hs.UI.assets.InterfaceImage`. Individual missing
+images use the configured game art or the selected theme's drawing
+fallback. The client requires no separate layout compilation step.
 
 All skins draw through the documented Lua UI API. The same managed pack contains
 the layout and renderer on each supported platform. It uses the client to resolve

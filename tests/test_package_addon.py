@@ -13,18 +13,26 @@ spec.loader.exec_module(packager)
 
 
 class PackageTests(unittest.TestCase):
-    def test_repository_download_matches_manifest_and_sources(self):
+    def test_release_download_matches_manifest_and_sources(self):
         text = (ROOT / "hailstone-addon.txt").read_text()
         version = json.loads((ROOT / "skins.json").read_text())["version"]
         self.assertIn("version " + version + "\n", text,
                       "Refresh the repository portable archive/manifest after freezing the Lua runtime")
         self.assertIn("kind ui\n", text)
+        self.assertIn("min_client 0.7.5-beta\n", text)
         records = [line.split() for line in text.splitlines() if line.startswith("package ")]
         self.assertEqual(len(records), 1)
-        _, platform, size, sha, name = records[0]
+        _, platform, size, sha, url = records[0]
         self.assertEqual(platform, "any")
-        self.assertEqual(Path(name).name, name)
-        archive = ROOT / name
+        with tempfile.TemporaryDirectory() as tmp:
+            manifest, archive = packager.package(version, tmp, release=True)
+            # The release signer adds the public key and signature after packaging.
+            unsigned_lines = [line for line in text.splitlines() if not line.startswith(("key ", "signature "))]
+            self.assertEqual(unsigned_lines, manifest.read_text().splitlines())
+            self.assertEqual(url, f"https://github.com/fryguy503/hailstone-ui-pack/releases/download/v{version}/{archive.name}")
+            self.check_archive(archive, size, sha)
+
+    def check_archive(self, archive, size, sha):
         data = archive.read_bytes()
         self.assertEqual(len(data), int(size))
         self.assertEqual(hashlib.sha256(data).hexdigest(), sha)

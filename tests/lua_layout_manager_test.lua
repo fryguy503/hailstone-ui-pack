@@ -216,7 +216,11 @@ do
   eq(D.env.modern.solved,nil)
   ok(D.refreshed>=1)
   M.Close();S=M.Open("PlayerWindow")
+  D.env.modern.layouts={[""]={geometry=8},plugin={geometry=8}}
+  D.env.modern.geometry=8
   ok(M.Apply(M.Undo()))
+  eq(D.env.modern.geometry,9)
+  eq(D.env.modern.layouts.plugin.geometry,8)
   eq(store["hud.pos.PlayerWindow"],"600,300");eq(store["hud.rolled.PlayerWindow"],"1")
   eq(M.Undo(),nil)
   store[profileKey(2)]="1|Invalid|800|600|hud.pos.bad=nan,2"
@@ -352,7 +356,17 @@ do
   D.frame("Tools","Open##plugin2");eq(D.dispatched,2);eq(D.depth,0);eq(D.lastId,"second")
   D.plugins[1],D.plugins[2]=D.plugins[2],D.plugins[1]
   D.frame("Tools","Open##plugin1");eq(D.dispatched,1);eq(D.depth,0);eq(D.lastId,"second")
+  D.dispatched=nil
+  D.plugins[1].token=321
+  D.API.plugins.MenuActivate=function(token)D.activated=token;return false end
+  D.frame("Tools","Open##plugin1")
+  eq(D.activated,321);eq(D.dispatched,nil,"stale token must not activate the replacement")
+  D.activated=nil
+  D.frame("Tools","Open##plugin2")
+  eq(D.activated,nil);eq(D.dispatched,nil,"missing token cannot use positional dispatch")
   D.blocked="MenuClick"
+  D.frame("Tools","Open##plugin1");eq(D.activated,321)
+  D.API.plugins.MenuActivate=nil
   local count=D.menus
   D.frame("Tools");eq(D.menus,count)
   D.blocked=nil

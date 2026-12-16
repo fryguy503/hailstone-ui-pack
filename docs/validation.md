@@ -4,6 +4,32 @@ The normal addon ships all twenty Lua layout sets. Startup uses its installed
 `lib/layouts/` modules and approved Default inheritance, without a local compiler
 or private `ui-data/` setup. No XML renderer is shipped or used.
 
+## Version 1.0.0-rc.3
+
+Windows checks used Lua 5.4 and Hailstone `a8600167`. The fixtures cover
+same-name targets, missing actors, known zero aggro, stale plugin menu
+tokens and layout changes with separate Modern owners. The tests also
+exercise the older menu and target APIs. The upstream package tool
+accepted all 1,256 files. The only payload changes from RC2 are the layout
+manager, the status presenter and the Nemesis source notice. The local
+installer accepted both a clean install and the RC2 upgrade. The inactive
+Lua bootstrap resolved all 3,281 layouts in the twenty upgraded skins.
+
+The API and Lua contract tests also passed on Hailstone `ede265377` (UI
+API 1.28). A Lua check paired that revision's Modern layout solver with
+the pack's placement rules and synthetic frames at 800×600, 1280×720,
+1920×1080 and 720×1280. At 100% and 125% scale, positions stayed in
+bounds and repeated solves kept the player and target frames separate.
+
+In a synthetic Target window, the Lua size and draw path used about
+0.055 KiB per call pair in both releases. Two passes of 5,000 calls
+after 500 warm-up calls each measured 10.2–11.2 µs for RC2 and 10.8–11.2 µs
+for RC3 with a matching meter. Alternating a matching and mismatched meter
+measured 10.2–11.4 µs and 11.4–11.8 µs respectively. Only RC3 hid the
+mismatched reading. The fixture used a stub host and draw sink and
+excluded client allocations, graphics and network work. Live interaction
+and the full HUD budget still need in-client testing.
+
 ## Version 1.0.0-rc.2
 
 This build remains a release candidate. The high-cost frames exceed the

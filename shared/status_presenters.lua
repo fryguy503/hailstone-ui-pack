@@ -908,8 +908,20 @@ function M.BodyOnlySize(screen)
   stockExtendedSize=false
   return true
 end
+local function aggroMatches()
+  local identity=fn("session","TargetIdentity")
+  if identity then
+    -- A locked aggro meter can describe another spawn with the same name.
+    local _,matches=identity()
+    return matches==true
+  end
+  local name=call("character","Label",28)
+  return name~=nil and name~="" and call("character","Label",302)==name
+end
 function M.Shown(screen,node)
   if node.statusReplaced then return false end
+  if screen=="TargetWindow" and node.type=="Gauge" and not node.statusExtra
+    and tonumber(node.gaugeEqType or node.eqType)==149 and not aggroMatches() then return false end
   if coverageProbe and coverageProbe.screen==screen then return nodeShown(screen,node) end
   if screen=="GroupWindow"and node.statusNativeName then
     local visible=childShown(screen,node.statusNativeName)
@@ -1219,7 +1231,7 @@ local function missingTargetGauges(covered)
   end
   if not covered["gauge:149"]then
     local _,_,raw=call("character","Gauge",149)
-    aggro=raw~=nil and raw~=-1 and call("character","Label",302)==call("character","Label",28)
+    aggro=raw~=nil and raw~=-1 and aggroMatches()
   end
   return target,aggro
 end

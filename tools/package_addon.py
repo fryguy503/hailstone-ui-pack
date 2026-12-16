@@ -296,7 +296,7 @@ def sources(root=ROOT):
     return sorted(entries.items())
 
 
-def package(version, out, root=ROOT):
+def package(version, out, root=ROOT, *, release=False):
     if not VERSION.fullmatch(version):
         raise ValueError("Use a semantic version, such as 0.1.0-preview.1")
     entries = sources(root)
@@ -311,15 +311,18 @@ def package(version, out, root=ROOT):
             item.compress_type = zipfile.ZIP_DEFLATED
             z.writestr(item, path.read_bytes())
     data = archive.read_bytes()
+    source = archive.name
+    if release:
+        source = f"https://github.com/fryguy503/hailstone-ui-pack/releases/download/v{version}/{archive.name}"
     manifest = out / "hailstone-addon.txt"
     manifest.write_text(
         "hailstone-addon 1\nname ui-pack\nkind ui\n"
         f"version {version}\n"
-        "min_client 0.7.1-beta\n"
+        "min_client 0.7.5-beta\n"
         "author Fryguy\n"
         "description Twenty ready-to-use Lua interfaces with bundled layouts and UI artwork.\n"
         "caps none\n"
-        f"package any {len(data)} {hashlib.sha256(data).hexdigest()} {archive.name}\n",
+        f"package any {len(data)} {hashlib.sha256(data).hexdigest()} {source}\n",
         encoding="utf-8", newline="\n")
     return manifest, archive
 
@@ -328,11 +331,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--version", default=json.loads((ROOT / "skins.json").read_text(encoding="utf-8"))["version"])
     parser.add_argument("--out", type=Path, default=ROOT / "artifacts" / "addon")
+    parser.add_argument("--release", action="store_true",
+                        help="Use the matching versioned GitHub release URL in the manifest")
     parser.add_argument("--root-manifest", action="store_true",
                         help="Copy the matching manifest to the repository root for release preparation")
     args = parser.parse_args()
     try:
-        manifest, archive = package(args.version, args.out)
+        manifest, archive = package(args.version, args.out, release=args.release)
         if args.root_manifest:
             (ROOT / "hailstone-addon.txt").write_bytes(manifest.read_bytes())
         print(manifest)

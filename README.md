@@ -12,7 +12,8 @@ The empty Velious source folder is excluded by request. See [skins.json](skins.j
 
 ## Install
 
-Install `fryguy503/hailstone-ui-pack` through Hailstone's **Add-ons** window.
+In Hailstone 0.7.5-beta or later, install `fryguy503/hailstone-ui-pack`
+through the **Add-ons** window.
 Then choose a skin from the normal **User Interface** list at login or in
 Options. All twenty interfaces are included in the addon download.
 
@@ -82,10 +83,16 @@ preview changes, snap windows to a grid or switch between Classic and
 Enhanced controls. Use **Tools** for Modern managers and active add-ons.
 See [layouts, import and recovery](docs/features.md).
 
-This checkout prepares **1.0.0-rc.2**. The previous stable release is
-0.2.0. Importing Classic positions and showing the equipped character need
-a client with the [optional host APIs](docs/interfaces.md). A skin's own
-artwork takes precedence. Older clients keep the equipment drop area.
+**1.0.0-rc.3** uses Hailstone's target identity to keep another actor's
+aggro out of the Target window. The Tools menu checks that an add-on
+action still belongs to the selected entry. Both changes use UI API 1.27
+when available. Applying a skin layout also refreshes Modern's placement
+cache for windows with different HUD scales.
+
+The previous stable release is 0.2.0. Importing Classic positions and showing
+the equipped character need a client with the [optional host APIs](docs/interfaces.md).
+A skin's own artwork takes precedence. The equipment drop area remains
+available when the client cannot draw the character.
 
 The 18 Classic references cover inventory, hotbar, chat and backpack layouts. Text,
 opacity, artwork and some control positions still differ. See
@@ -93,7 +100,8 @@ opacity, artwork and some control positions still differ. See
 
 ## Package contents
 
-The root manifest names the matching `ui-pack-<version>.zip`. It contains twenty
+The root manifest links to the matching GitHub release asset
+`ui-pack-<version>.zip`. It contains twenty
 interface descriptors, shared Lua code, shared PNG artwork and bounded Lua layout
 modules under each interface's `lib/layouts/` directory. Missing layout modules
 or referenced image files prevent a
@@ -107,10 +115,16 @@ maintainers; they are not an installation step for players.
 ## Build and verify
 
 ```powershell
+$env:HAILSTONE_CLIENT_ROOT = 'C:\src\hailstone-client'
 python tools/generate_catalog.py --check
-python tools/package_addon.py --out . --root-manifest
+python tools/package_addon.py --out artifacts/release --release --root-manifest
 python -m unittest discover -s tests -p "test_*.py" -v
 ```
+
+Sign the staged manifest with the existing add-on key, then copy the
+signed manifest to the repository root. Publish the signed manifest and
+ZIP from `artifacts/release/` together with the matching Nemesis source
+supplement listed in the third-party notices.
 
 The populated HUD uses a texture page in each skin's artwork folder on older
 clients. The page combines complete source sheets and repeats the outer texels

@@ -347,7 +347,12 @@ function M.Undo()
 end
 local function refresh()
   local shared=rawget(_G,"modern")
-  if shared then shared.solved=nil end
+  if shared then
+    -- Current Modern shares geometry across owners with separate HUD scales.
+    -- Older versions keep one solved layout for the whole display.
+    if shared.layouts and shared.geometry then shared.geometry=shared.geometry+1 end
+    shared.solved=nil
+  end
   local result=false
   if supported("layoutProfiles","Refresh") then result=API.layoutProfiles.Refresh() end
   ui.Invalidate()
@@ -536,9 +541,8 @@ local function tools()
   ui.TextDisabled("Active add-ons")
   if context.canShow("OptionsWindow") and ui.Button("Open Options") then API.windows.Show("OptionsWindow",true) end
   ui.TextWrapped("See Addons in Options for settings contributed by active plugins.")
-  -- Keep the host's current order. MenuClick dispatches as the owning
-  -- plugin and checks that the entry is still reachable.
-  if supported("plugins","Menu") and supported("plugins","MenuClick") then
+  local checked=supported("plugins","MenuActivate")
+  if supported("plugins","Menu") and (checked or supported("plugins","MenuClick")) then
     local entries=API.plugins.Menu()
     if #entries==0 then ui.TextDisabled("No add-on menu entries.") end
     for i,item in ipairs(entries) do
@@ -548,7 +552,14 @@ local function tools()
       ui.PopID()
       ui.SameLine()
       ui.TextWrapped(item.plugin)
-      if clicked then API.plugins.MenuClick(i);return end
+      if clicked then
+        -- A retired token must never fall through to a different action at
+        -- the same index. Only older hosts need the positional API.
+        if checked then
+          if item.token then API.plugins.MenuActivate(item.token) end
+        else API.plugins.MenuClick(i) end
+        return
+      end
     end
   end
 end
